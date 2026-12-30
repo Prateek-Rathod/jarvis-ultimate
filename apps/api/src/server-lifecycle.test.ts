@@ -20,9 +20,14 @@ describe("API startup lifecycle", () => {
     const listen = vi.fn();
     const initializeDatabase = vi.fn().mockRejectedValue(new Error("database unavailable"));
 
-    await expect(startApiServer({ port: 3001, initializeDatabase, listen })).rejects.toThrow(
-      "database unavailable",
-    );
+    await expect(
+      startApiServer({
+        port: 3001,
+        initializeDatabase,
+        listen,
+        databaseRetryAttempts: 0,
+      }),
+    ).rejects.toThrow("database unavailable");
     expect(listen).not.toHaveBeenCalled();
   });
 
@@ -73,5 +78,26 @@ describe("API startup lifecycle", () => {
         blocker.close((error) => (error ? reject(error) : resolve()));
       });
     }
+  });
+
+  it("retries database initialization before opening the listener", async () => {
+    const initializeDatabase = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("database unavailable"))
+      .mockResolvedValueOnce(undefined);
+    const app = express();
+    app.get("/health/live", (_request, response) => response.json({ status: "ok" }));
+    const listen = vi.fn((port: number) => app.listen(port));
+
+    server = await startApiServer({
+      port: 0,
+      initializeDatabase,
+      listen,
+      databaseRetryAttempts: 1,
+      databaseRetryDelayMs: 0,
+    });
+
+    expect(initializeDatabase).toHaveBeenCalledTimes(2);
+    expect(listen).toHaveBeenCalledOnce();
   });
 });

@@ -14,7 +14,15 @@ import {
   VolumeX,
 } from "lucide-react";
 import { apiRequest } from "../../lib/api";
+import { saveStoredThemePreference } from "../../lib/theme";
 import { applySpeechOptions, cancelSpeech, resolveSpeechOptions } from "../../lib/speechControls";
+import {
+  DEFAULT_AGENT_VOICE_PREFERENCES,
+  readAgentVoicePreferences,
+  saveAgentVoicePreferences,
+  type AgentVoicePreferences,
+} from "../../lib/voicePreferences";
+import { WAKE_PHRASE_OPTIONS } from "../../lib/wakeWord";
 import type { User, UserPreferences } from "../../types";
 
 const PREFERENCE_QUERY_KEY = ["preferences"];
@@ -35,6 +43,7 @@ export function SettingsPage({ user }: { user: User }) {
   const [saveError, setSaveError] = useState("");
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [speechStatus, setSpeechStatus] = useState("");
+  const [voiceModePreferences, setVoiceModePreferences] = useState(readAgentVoicePreferences);
   const speechTestSequenceRef = useRef(0);
   const preferencesQuery = useQuery({
     queryKey: PREFERENCE_QUERY_KEY,
@@ -71,10 +80,27 @@ export function SettingsPage({ user }: { user: User }) {
   function updatePreference<K extends keyof UserPreferences>(key: K, value: UserPreferences[K]) {
     setSaveError("");
     setSaveStatus("Saving changes…");
+    if (key === "theme") saveStoredThemePreference(value as UserPreferences["theme"]);
     const latest = queryClient.getQueryData<UserPreferences>(PREFERENCE_QUERY_KEY) ?? preferences;
     queryClient.setQueryData<UserPreferences>(PREFERENCE_QUERY_KEY, { ...latest, [key]: value });
     const update: Partial<UserPreferences> = { [key]: value };
     savePreference.mutate(update);
+  }
+
+  function updateVoiceModePreference<K extends keyof AgentVoicePreferences>(
+    key: K,
+    value: AgentVoicePreferences[K],
+  ) {
+    const updated = { ...voiceModePreferences, [key]: value };
+    try {
+      saveAgentVoicePreferences(updated);
+      setVoiceModePreferences(updated);
+      setSaveError("");
+      setSaveStatus("Agent voice controls saved in this browser.");
+    } catch {
+      setSaveStatus("");
+      setSaveError("Agent voice controls could not be saved in this browser.");
+    }
   }
 
   function testVoice() {
@@ -216,12 +242,67 @@ export function SettingsPage({ user }: { user: User }) {
             }}
           />
         </div>
+        <div className="settings-row">
+          <div className="settings-copy">
+            <strong>Continuous Agent conversation</strong>
+            <span>Keep listening for the next command after JARVIS finishes speaking.</span>
+          </div>
+          <SettingsToggle
+            label="Continuous Agent conversation"
+            checked={voiceModePreferences.continuousConversationEnabled}
+            disabled={false}
+            onChange={(value) => updateVoiceModePreference("continuousConversationEnabled", value)}
+          />
+        </div>
+        <div className="settings-row">
+          <div className="settings-copy">
+            <strong>Hey Jarvis wake-word standby</strong>
+            <span>Allow Agent Mode to wait for your selected wake phrase while open.</span>
+          </div>
+          <SettingsToggle
+            label="Hey Jarvis wake-word standby"
+            checked={voiceModePreferences.wakeWordEnabled}
+            disabled={false}
+            onChange={(value) => updateVoiceModePreference("wakeWordEnabled", value)}
+          />
+        </div>
+        <div className="settings-row">
+          <div className="settings-copy">
+            <strong>Speak Agent Mode responses</strong>
+            <span>When disabled, Agent Mode keeps responses on screen and listens again.</span>
+          </div>
+          <SettingsToggle
+            label="Speak Agent Mode responses"
+            checked={voiceModePreferences.spokenResponsesEnabled}
+            disabled={false}
+            onChange={(value) => updateVoiceModePreference("spokenResponsesEnabled", value)}
+          />
+        </div>
         {!speechSupported && (
           <div className="settings-inline-note">
             Speech synthesis is not supported by this browser. Other settings are still saved.
           </div>
         )}
         <div className="settings-grid">
+          <label className="settings-field">
+            <span>Wake phrase</span>
+            <small>Wake-word standby works only while Agent Mode is open in this browser.</small>
+            <select
+              value={voiceModePreferences.wakePhrase}
+              disabled={!voiceModePreferences.wakeWordEnabled}
+              onChange={(event) => {
+                const phrase = WAKE_PHRASE_OPTIONS.find((option) => option === event.target.value);
+                if (phrase) updateVoiceModePreference("wakePhrase", phrase);
+              }}
+            >
+              {WAKE_PHRASE_OPTIONS.map((phrase) => (
+                <option key={phrase} value={phrase}>
+                  {phrase}
+                  {phrase === DEFAULT_AGENT_VOICE_PREFERENCES.wakePhrase ? " · default" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
           <label className="settings-field">
             <span>Voice</span>
             <small>Voice names and availability vary by browser and operating system.</small>

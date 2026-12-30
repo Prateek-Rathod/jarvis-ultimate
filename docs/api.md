@@ -55,14 +55,19 @@ Both routes are authenticated; updates also require `X-CSRF-Token`. Preferences 
 ## Agent Mode and voice experience
 
 - `GET /api/v1/agent/capabilities` — reports whether Agent Mode is available to the authenticated account and returns the fixed tool registry.
+- `POST /api/v1/agent/sessions` — creates or resumes the authenticated user's active Agent session.
+- `GET /api/v1/agent/sessions/current` — returns the authenticated user's active Agent session.
+- `POST /api/v1/agent/sessions/:id/context` — merges a validated context object into an owned active session.
+- `POST /api/v1/agent/sessions/:id/instructions` — records a bounded instruction history in an owned active session.
+- `POST /api/v1/agent/sessions/:id/end` — ends an owned active Agent session.
 - `GET /api/v1/agent/tasks` — lists up to 50 agent tasks belonging to the signed-in user.
 - `GET /api/v1/agent/tasks/:id` — returns an owned task and its ordered execution steps; other users' tasks return `404`.
-- `POST /api/v1/agent/tasks` — accepts `{ "instruction": "Create task: Review the React hooks guide" }`; requires authentication, `X-CSRF-Token`, a valid UUID `Idempotency-Key`, and is rate-limited.
+- `POST /api/v1/agent/tasks` — accepts `{ "instruction": "Create task: Review the React hooks guide", "sessionId": "..." }`; `sessionId` is optional. Requires authentication, `X-CSRF-Token`, a valid UUID `Idempotency-Key`, and is rate-limited.
 - `POST /api/v1/agent/tasks/:id/confirm-navigation` — records an owned pending website action as confirmed by the browser client. General website opens require a confirmation click; an explicit play-song voice request authorizes direct navigation to its validated YouTube search.
 - `POST /api/v1/agent/tasks/:id/cancel` — cancels an owned task only while planning/running/awaiting approval. A committed action cannot be undone.
 - `DELETE /api/v1/agent/tasks/:id` — deletes an owned terminal task-history record and its steps. Active tasks must be cancelled or completed first.
 
-Agent Mode is available to authenticated accounts in local development for testing. Non-development environments continue to require the existing active `AgentEntitlement` row. There is no email allowlist or billing/checkout flow. Existing task ownership rules remain in force.
+Agent Mode is available to authenticated accounts in development and production without a billing entitlement. Existing task ownership, confirmation, validation, CSRF, and rate-limit rules remain in force. The persistent session is database-backed and remains active until explicitly ended. Session and task mutations are user-scoped.
 
 The full-screen Agent Mode starts microphone capture only after the user starts a voice call. It uses browser speech recognition and synthesis where supported, resumes recognition between spoken turns, offers interruption and end-call controls, and releases microphone tracks and its Web Audio analyser when the call ends. Its holographic skull and energy waves reflect voice state; microphone amplitude drives the listening animation locally, while speech output follows synthesis events because generated audio is not generally exposed for analysis. Markdown responses are rendered for display and normalized before speech playback. This is turn-based browser voice, not full-duplex speech-to-speech. General conversation and task planning use the existing authenticated conversation stream; verified task actions use the authenticated task API or agent endpoints. It can create, list, complete, and explicitly confirm deletion of the user's tasks, and carry task-creation and search refinements across relevant follow-up turns. Its deterministic agent registry also supports navigation to validated websites, YouTube search, and Bing web/image search pages. General website opens require explicit confirmation; a specific spoken play-song request can directly navigate to a validated YouTube search URL without a second confirmation. Search-page fallback only opens the provider's search URL; it does not retrieve results on the server or start YouTube playback. Persistent reminders, notification delivery, and external calendar writes are not implemented because the project has no reminder scheduler or notification-delivery service.
 

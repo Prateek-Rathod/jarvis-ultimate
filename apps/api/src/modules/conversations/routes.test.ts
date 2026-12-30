@@ -8,8 +8,14 @@ const mocks = vi.hoisted(() => ({
     AI_BASE_URL: "https://api.groq.com/openai/v1",
     AI_MODEL: "openai/gpt-oss-120b",
   },
+  conversationFindMany: vi.fn(),
   conversationFindFirst: vi.fn(),
   conversationUpdate: vi.fn(),
+  conversationUpdateMany: vi.fn(),
+  conversationShareEmailCreateMany: vi.fn(),
+  conversationShareEmailDeleteMany: vi.fn(),
+  oauthAccountFindFirst: vi.fn(),
+  transaction: vi.fn(),
   messageCreate: vi.fn(),
   messageFindMany: vi.fn(),
   preferenceFindUnique: vi.fn(),
@@ -20,14 +26,22 @@ vi.mock("../../config/env.js", () => ({ env: mocks.env }));
 vi.mock("../../database/client.js", () => ({
   prisma: {
     conversation: {
+      findMany: mocks.conversationFindMany,
       findFirst: mocks.conversationFindFirst,
       update: mocks.conversationUpdate,
+      updateMany: mocks.conversationUpdateMany,
     },
+    conversationShareEmail: {
+      createMany: mocks.conversationShareEmailCreateMany,
+      deleteMany: mocks.conversationShareEmailDeleteMany,
+    },
+    oAuthAccount: { findFirst: mocks.oauthAccountFindFirst },
     message: {
       create: mocks.messageCreate,
       findMany: mocks.messageFindMany,
     },
     userPreference: { findUnique: mocks.preferenceFindUnique },
+    $transaction: mocks.transaction,
   },
 }));
 vi.mock("../../middleware/authentication.js", () => ({
@@ -83,8 +97,22 @@ describe("conversation provider streaming", () => {
   });
 
   beforeEach(() => {
+    mocks.conversationFindMany.mockResolvedValue([]);
     mocks.conversationFindFirst.mockResolvedValue({ id: conversationId });
     mocks.conversationUpdate.mockResolvedValue({});
+    mocks.conversationUpdateMany.mockResolvedValue({ count: 1 });
+    mocks.conversationShareEmailCreateMany.mockResolvedValue({ count: 0 });
+    mocks.conversationShareEmailDeleteMany.mockResolvedValue({ count: 0 });
+    mocks.oauthAccountFindFirst.mockResolvedValue({ id: "verified-google-account" });
+    mocks.transaction.mockImplementation(
+      async (callback: (transaction: unknown) => Promise<unknown>) =>
+        callback({
+          conversationShareEmail: {
+            deleteMany: mocks.conversationShareEmailDeleteMany,
+            createMany: mocks.conversationShareEmailCreateMany,
+          },
+        }),
+    );
     mocks.messageCreate.mockReset();
     mocks.messageCreate
       .mockResolvedValueOnce({ id: "user-message" })
@@ -305,5 +333,83 @@ describe("conversation provider streaming", () => {
     expect(systemPrompt).not.toContain(
       "helpful personal assistant. Be clear about what you can and cannot do",
     );
+  });
+
+  it("filters archived conversations and sorts pinned conversations first", async () => {
+    const response = await nativeFetch(`${origin}/conversations?archived=true`);
+    const query = mocks.conversationFindMany.mock.calls[0][0] as {
+      where: { userId: string; archivedAt: { not: null } | null };
+      orderBy: Array<Record<string, unknown>>;
+    };
+
+    expect(response.status).toBe(200);
+    expect(query.where).toMatchObject({ userId: "user-id", archivedAt: { not: null } });
+    expect(query.orderBy[0]).toEqual({ pinnedAt: { sort: "desc", nulls: "last" } });
+  });
+
+  it("updates pin and archive state only for the owning user", async () => {
+    const response = await nativeFetch(`${origin}/conversations/${conversationId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned: true, archived: false }),
+    });
+    const update = mocks.conversationUpdateMany.mock.calls[0][0] as {
+      where: { id: string; userId: string };
+      data: { pinnedAt: Date; archivedAt: null };
+    };
+
+    expect(response.status).toBe(200);
+    expect(update.where).toEqual({ id: conversationId, userId: "user-id" });
+    expect(update.data.pinnedAt).toBeInstanceOf(Date);
+    expect(update.data.archivedAt).toBeNull();
+  });
+
+  it("replaces approved share emails after normalizing and deduplicating them", async () => {
+    const response = await nativeFetch(`${origin}/conversations/${conversationId}/share`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ emails: [" Reader@Example.com ", "reader@example.com"] }),
+    });
+    const body = (await response.json()) as { data: { emails: string[] } };
+    const create = mocks.conversationShareEmailCreateMany.mock.calls[0][0] as {
+      data: Array<{ conversationId: string; email: string }>;
+    };
+
+    expect(response.status).toBe(200);
+    expect(body.data.emails).toEqual(["reader@example.com"]);
+    expect(create.data).toEqual([{ conversationId, email: "reader@example.com" }]);
+    expect(mocks.transaction).toHaveBeenCalledOnce();
+  });
+
+  it("does not return a shared conversation to an account without verified Google email", async () => {
+    mocks.oauthAccountFindFirst.mockResolvedValue(null);
+
+    const response = await nativeFetch(`${origin}/conversations/shared/${conversationId}`);
+
+    expect(response.status).toBe(404);
+    expect(mocks.conversationFindFirst).not.toHaveBeenCalled();
+  });
+
+  it("returns shared messages only for an approved verified account email", async () => {
+    mocks.conversationFindFirst.mockResolvedValue({
+      id: conversationId,
+      title: "Shared notes",
+      messages: [{ id: "shared-message", role: "assistant", content: "Approved content." }],
+    });
+
+    const response = await nativeFetch(`${origin}/conversations/shared/${conversationId}`);
+    const body = (await response.json()) as {
+      data: { id: string; title: string; messages: Array<{ content: string }> };
+    };
+    const lookup = mocks.conversationFindFirst.mock.calls[0][0] as {
+      where: { id: string; sharedWithEmails: { some: { email: string } } };
+    };
+
+    expect(response.status).toBe(200);
+    expect(lookup.where).toEqual({
+      id: conversationId,
+      sharedWithEmails: { some: { email: "user@example.com" } },
+    });
+    expect(body.data.messages[0]?.content).toBe("Approved content.");
   });
 });

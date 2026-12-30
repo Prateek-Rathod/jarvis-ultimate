@@ -131,6 +131,12 @@ describe("API security and liveness", () => {
     });
     expect(agentAction.status).toBe(401);
     expect((await agentAction.json()).error.code).toBe("UNAUTHENTICATED");
+
+    const agentSession = await fetch(`${origin}/api/v1/agent/sessions`, {
+      method: "POST",
+    });
+    expect(agentSession.status).toBe(401);
+    expect((await agentSession.json()).error.code).toBe("UNAUTHENTICATED");
   });
 
   it("rejects state-changing requests from an untrusted origin", async () => {

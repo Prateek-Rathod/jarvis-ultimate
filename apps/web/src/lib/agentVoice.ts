@@ -224,6 +224,15 @@ export function transitionAgentVoiceState(
   return next;
 }
 
+export function shouldAutoResumeVoiceInput(
+  callActive: boolean,
+  microphoneMuted: boolean,
+  continuousConversation: boolean,
+  wakeWordStandby: boolean,
+): boolean {
+  return callActive && !microphoneMuted && (continuousConversation || wakeWordStandby);
+}
+
 export type AgentVoiceState =
   | "idle"
   | "requesting_permission"
@@ -239,7 +248,7 @@ export type AgentVoiceState =
 
 const allowedTransitions: Record<AgentVoiceState, AgentVoiceState[]> = {
   idle: ["requesting_permission", "processing", "error"],
-  requesting_permission: ["wake_listening", "listening", "idle", "error"],
+  requesting_permission: ["wake_listening", "listening", "processing", "speaking", "idle", "error"],
   wake_listening: ["activated", "requesting_permission", "idle", "error"],
   activated: ["speaking", "listening", "processing", "wake_listening", "idle", "error"],
   listening: [
@@ -254,6 +263,8 @@ const allowedTransitions: Record<AgentVoiceState, AgentVoiceState[]> = {
     "executing",
     "awaiting_clarification",
     "speaking",
+    "requesting_permission",
+    "listening",
     "wake_listening",
     "idle",
     "interrupted",

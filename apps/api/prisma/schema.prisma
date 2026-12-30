@@ -7,21 +7,36 @@ datasource db {
 }
 
 model User {
-  id            String          @id @default(uuid()) @db.Uuid
-  email         String          @unique
-  passwordHash  String
-  displayName   String
-  timezone      String          @default("UTC")
-  createdAt     DateTime        @default(now())
-  updatedAt     DateTime        @updatedAt
-  sessions      Session[]
-  preferences   UserPreference?
-  conversations Conversation[]
-  tasks         Task[]
-  reminders     Reminder[]
-  memories      Memory[]
+  id               String            @id @default(uuid()) @db.Uuid
+  email            String            @unique
+  passwordHash     String?
+  displayName      String
+  timezone         String            @default("UTC")
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  sessions         Session[]
+  preferences      UserPreference?
+  conversations    Conversation[]
+  tasks            Task[]
+  reminders        Reminder[]
+  memories         Memory[]
+  oauthAccounts    OAuthAccount[]
   agentEntitlement AgentEntitlement?
-  agentTasks    AgentTask[]
+  agentTasks       AgentTask[]
+  agentSessions    AgentSession[]
+}
+
+model OAuthAccount {
+  id                String   @id @default(uuid()) @db.Uuid
+  userId            String   @db.Uuid
+  provider          String
+  providerAccountId String
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
 }
 
 model Session {
@@ -62,8 +77,20 @@ model Conversation {
   updatedAt  DateTime  @updatedAt
   user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages   Message[]
+  sharedWithEmails ConversationShareEmail[]
 
   @@index([userId, updatedAt])
+}
+
+model ConversationShareEmail {
+  id             String       @id @default(uuid()) @db.Uuid
+  conversationId String       @db.Uuid
+  email          String
+  createdAt      DateTime     @default(now())
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, email])
+  @@index([email])
 }
 
 model Message {
@@ -96,31 +123,55 @@ model Task {
 }
 
 model AgentEntitlement {
-  id           String   @id @default(uuid()) @db.Uuid
-  userId       String   @unique @db.Uuid
-  status       String   @default("inactive")
-  capabilities String[] @default([])
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @unique @db.Uuid
+  status       String    @default("inactive")
+  capabilities String[]  @default([])
   expiresAt    DateTime?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model AgentTask {
-  id             String           @id @default(uuid()) @db.Uuid
-  userId         String           @db.Uuid
-  instruction    String           @db.Text
-  status         String           @default("queued")
-  result         String?          @db.Text
-  idempotencyKey String?
-  createdAt      DateTime         @default(now())
-  updatedAt      DateTime         @updatedAt
-  completedAt    DateTime?
-  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  steps          AgentTaskStep[]
+  id               String          @id @default(uuid()) @db.Uuid
+  userId           String          @db.Uuid
+  instruction      String          @db.Text
+  status           String          @default("queued")
+  result           String?         @db.Text
+  idempotencyKey   String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+  completedAt      DateTime?
+  priority         Int             @default(0)
+  parentTaskId     String?         @db.Uuid
+  sessionId        String?         @db.Uuid
+  executionHistory Json            @default("[]")
+  user             User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parentTask       AgentTask?      @relation("AgentTaskParent", fields: [parentTaskId], references: [id], onDelete: SetNull)
+  childTasks       AgentTask[]     @relation("AgentTaskParent")
+  session          AgentSession?   @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  steps            AgentTaskStep[]
 
   @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
+  @@index([sessionId, status, createdAt])
+  @@index([parentTaskId])
+}
+
+model AgentSession {
+  id            String      @id @default(uuid()) @db.Uuid
+  userId        String      @db.Uuid
+  status        String      @default("active")
+  context       Json        @default("{}")
+  currentTaskId String?     @db.Uuid
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+  endedAt       DateTime?
+  user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tasks         AgentTask[]
+
+  @@index([userId, status, updatedAt])
 }
 
 model AgentTaskStep {

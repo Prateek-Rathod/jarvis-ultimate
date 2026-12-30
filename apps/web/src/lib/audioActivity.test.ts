@@ -1,7 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
-import { calculateAudioLevel, monitorMicrophoneActivity } from "./audioActivity";
+import {
+  calculateAudioLevel,
+  getMicrophoneErrorMessage,
+  monitorMicrophoneActivity,
+} from "./audioActivity";
 
 describe("calculateAudioLevel", () => {
+  it("provides specific microphone permission and device errors", () => {
+    expect(getMicrophoneErrorMessage("NotAllowedError")).toContain("denied");
+    expect(getMicrophoneErrorMessage("NotFoundError")).toContain("No microphone");
+    expect(getMicrophoneErrorMessage("NotReadableError")).toContain("busy");
+    expect(getMicrophoneErrorMessage("OverconstrainedError")).toContain("matched");
+    expect(getMicrophoneErrorMessage("AbortError")).toContain("cancelled");
+  });
   it("returns zero for silence and empty samples", () => {
     expect(calculateAudioLevel(new Uint8Array())).toBe(0);
     expect(calculateAudioLevel(new Uint8Array([128, 128, 128]))).toBe(0);

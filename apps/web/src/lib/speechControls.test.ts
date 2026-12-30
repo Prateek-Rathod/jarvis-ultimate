@@ -4,6 +4,8 @@ import {
   cancelSpeech,
   resolveSpeechOptions,
   shouldSpeakResponse,
+  unlockSpeechSynthesis,
+  waitForSpeechVoices,
 } from "./speechControls";
 
 function voice(name: string, lang: string, isDefault = false): SpeechSynthesisVoice {
@@ -53,5 +55,52 @@ describe("speech controls", () => {
     cancelSpeech({ cancel });
     cancelSpeech(undefined);
     expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("unlocks browser speech synthesis during the user gesture", () => {
+    const synthesis = {
+      cancel: vi.fn(),
+      resume: vi.fn(),
+      speak: vi.fn(),
+    };
+    const utterance = {
+      lang: "",
+      volume: 1,
+    } as SpeechSynthesisUtterance;
+
+    unlockSpeechSynthesis(synthesis, () => utterance, "en-IN");
+
+    expect(synthesis.cancel).toHaveBeenCalledTimes(2);
+    expect(synthesis.resume).toHaveBeenCalledOnce();
+    expect(synthesis.speak).toHaveBeenCalledWith(utterance);
+    expect(utterance.lang).toBe("en-IN");
+    expect(utterance.volume).toBe(0);
+  });
+
+  it("waits for voiceschanged when the browser initially returns no voices", async () => {
+    const events = new EventTarget();
+    const synthesis = {
+      getVoices: vi
+        .fn()
+        .mockReturnValueOnce([])
+        .mockReturnValueOnce([voice("Indian English", "en-IN")]),
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+    };
+    const result = waitForSpeechVoices(synthesis, 50);
+    events.dispatchEvent(new Event("voiceschanged"));
+    await expect(result).resolves.toEqual([voice("Indian English", "en-IN")]);
+  });
+
+  it("falls back to the available voice list after the loading timeout", async () => {
+    const removeEventListener = vi.fn();
+    const synthesis = {
+      getVoices: vi.fn(() => []),
+      addEventListener: vi.fn(),
+      removeEventListener,
+    };
+
+    await expect(waitForSpeechVoices(synthesis, 0)).resolves.toEqual([]);
+    expect(removeEventListener).toHaveBeenCalledWith("voiceschanged", expect.any(Function));
   });
 });

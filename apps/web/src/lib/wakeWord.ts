@@ -1,12 +1,36 @@
 export type WakePhraseMatch = { type: "none" } | { type: "wake"; command: string | null };
 
-const wakePhrasePattern = /^(?:hey|hi|okay|ok)\s+jarvis\b[\s,.:;!?-]*(.*)$/i;
+export const WAKE_PHRASE_OPTIONS = ["Hey Jarvis", "Okay Jarvis", "Hi Jarvis"] as const;
+export type WakePhrase = (typeof WAKE_PHRASE_OPTIONS)[number];
+export const DEFAULT_WAKE_PHRASE: WakePhrase = "Hey Jarvis";
 
-export function detectWakePhrase(transcript: string): WakePhraseMatch {
-  const match = wakePhrasePattern.exec(transcript.trim());
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function detectWakePhrase(
+  transcript: string,
+  wakePhrase: WakePhrase = DEFAULT_WAKE_PHRASE,
+): WakePhraseMatch {
+  const phrasePattern = new RegExp(
+    `^${wakePhrase.split(/\s+/).map(escapeRegExp).join("[\\s,.-]+")}\\b[\\s,.:;!?-]*(.*)$`,
+    "i",
+  );
+  const match = phrasePattern.exec(transcript.trim());
   if (!match) return { type: "none" };
   const command = match[1]?.trim();
   return { type: "wake", command: command || null };
+}
+
+export function isVoiceStandbyCommand(transcript: string): boolean {
+  const command = transcript
+    .trim()
+    .replace(/[.!?]+$/, "")
+    .replace(/^(?:(?:hey|hi|okay|ok)\s+)?jarvis[,:\s.-]+/i, "")
+    .replace(/[,.!?;:\s]+jarvis$/i, "")
+    .replace(/[.!?]+$/, "")
+    .trim();
+  return /^(?:go to sleep|stop listening|deactivate voice mode)$/i.test(command);
 }
 
 export type WakeCommandResolution =
@@ -15,11 +39,12 @@ export type WakeCommandResolution =
 export function resolveWakeCommand(
   finalizedTranscripts: readonly string[],
   awaitingCommand: boolean,
+  wakePhrase: WakePhrase = DEFAULT_WAKE_PHRASE,
 ): WakeCommandResolution {
   if (finalizedTranscripts.length === 0) return { type: "ignore" };
   if (awaitingCommand) {
     const firstTranscript = finalizedTranscripts[0] ?? "";
-    const wakeMatch = detectWakePhrase(firstTranscript);
+    const wakeMatch = detectWakePhrase(firstTranscript, wakePhrase);
     const commandParts =
       wakeMatch.type === "wake"
         ? [wakeMatch.command, ...finalizedTranscripts.slice(1)]
@@ -29,10 +54,10 @@ export function resolveWakeCommand(
   }
 
   const wakeIndex = finalizedTranscripts.findIndex(
-    (transcript) => detectWakePhrase(transcript).type === "wake",
+    (transcript) => detectWakePhrase(transcript, wakePhrase).type === "wake",
   );
   if (wakeIndex < 0) return { type: "ignore" };
-  const wakeMatch = detectWakePhrase(finalizedTranscripts[wakeIndex] ?? "");
+  const wakeMatch = detectWakePhrase(finalizedTranscripts[wakeIndex] ?? "", wakePhrase);
   if (wakeMatch.type === "none") return { type: "ignore" };
   const commandParts = [wakeMatch.command, ...finalizedTranscripts.slice(wakeIndex + 1)];
   const command = commandParts.filter((part): part is string => Boolean(part?.trim())).join(" ");

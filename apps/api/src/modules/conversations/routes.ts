@@ -19,13 +19,113 @@ const aiRequestLimiter = rateLimit({
 
 conversationRouter.get("/", async (request, response, next) => {
   try {
+    const query = z
+      .object({ archived: z.enum(["true", "false"]).optional() })
+      .safeParse(request.query);
+    if (!query.success) {
+      next(query.error);
+      return;
+    }
     const conversations = await prisma.conversation.findMany({
-      where: { userId: request.auth!.user.id, archivedAt: null },
-      orderBy: [{ pinnedAt: "desc" }, { updatedAt: "desc" }],
+      where: {
+        userId: request.auth!.user.id,
+        archivedAt: query.data.archived === "true" ? { not: null } : null,
+      },
+      orderBy: [{ pinnedAt: { sort: "desc", nulls: "last" } }, { updatedAt: "desc" }],
       take: 50,
-      select: { id: true, title: true, pinnedAt: true, createdAt: true, updatedAt: true },
+      select: {
+        id: true,
+        title: true,
+        pinnedAt: true,
+        archivedAt: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     });
     response.json({ success: true, data: conversations });
+  } catch (error) {
+    next(error);
+  }
+});
+
+conversationRouter.patch("/:id", requireCsrf, async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const input = z
+      .object({
+        pinned: z.boolean().optional(),
+        archived: z.boolean().optional(),
+      })
+      .strict()
+      .refine((value) => value.pinned !== undefined || value.archived !== undefined)
+      .safeParse(request.body);
+    if (!input.success) {
+      next(input.error);
+      return;
+    }
+
+    const result = await prisma.conversation.updateMany({
+      where: { id, userId: request.auth!.user.id },
+      data: {
+        ...(input.data.pinned === undefined
+          ? {}
+          : { pinnedAt: input.data.pinned ? new Date() : null }),
+        ...(input.data.archived === undefined
+          ? {}
+          : { archivedAt: input.data.archived ? new Date() : null }),
+      },
+    });
+    if (!result.count) {
+      response.status(404).json({
+        success: false,
+        error: { code: "CONVERSATION_NOT_FOUND", message: "Conversation not found." },
+        requestId: request.requestId,
+      });
+      return;
+    }
+    response.json({ success: true, data: { updated: true } });
+  } catch (error) {
+    next(error);
+  }
+});
+
+conversationRouter.get("/shared/:id", async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const email = request.auth!.user.email.trim().toLowerCase();
+    const verifiedAccount = await prisma.oAuthAccount.findFirst({
+      where: { userId: request.auth!.user.id, provider: "google" },
+      select: { id: true },
+    });
+    if (!verifiedAccount) {
+      response.status(404).json({
+        success: false,
+        error: { code: "SHARED_CONVERSATION_NOT_FOUND", message: "Shared conversation not found." },
+        requestId: request.requestId,
+      });
+      return;
+    }
+
+    const conversation = await prisma.conversation.findFirst({
+      where: { id, sharedWithEmails: { some: { email } } },
+      select: {
+        id: true,
+        title: true,
+        messages: {
+          select: { id: true, role: true, content: true, status: true, createdAt: true },
+          orderBy: { createdAt: "asc" },
+        },
+      },
+    });
+    if (!conversation) {
+      response.status(404).json({
+        success: false,
+        error: { code: "SHARED_CONVERSATION_NOT_FOUND", message: "Shared conversation not found." },
+        requestId: request.requestId,
+      });
+      return;
+    }
+    response.json({ success: true, data: conversation });
   } catch (error) {
     next(error);
   }
@@ -39,6 +139,104 @@ conversationRouter.post("/", requireCsrf, async (request, response, next) => {
       select: { id: true, title: true, createdAt: true, updatedAt: true },
     });
     response.status(201).json({ success: true, data: conversation });
+  } catch (error) {
+    next(error);
+  }
+});
+
+conversationRouter.get("/:id/share", async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const conversation = await prisma.conversation.findFirst({
+      where: { id, userId: request.auth!.user.id },
+      select: {
+        sharedWithEmails: { select: { email: true }, orderBy: { email: "asc" } },
+      },
+    });
+    if (!conversation) {
+      response.status(404).json({
+        success: false,
+        error: { code: "CONVERSATION_NOT_FOUND", message: "Conversation not found." },
+        requestId: request.requestId,
+      });
+      return;
+    }
+    response.json({
+      success: true,
+      data: { emails: conversation.sharedWithEmails.map(({ email }) => email) },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+conversationRouter.put("/:id/share", requireCsrf, async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const input = z
+      .object({
+        emails: z
+          .array(
+            z
+              .string()
+              .trim()
+              .email()
+              .max(254)
+              .transform((email) => email.toLowerCase()),
+          )
+          .max(50)
+          .transform((emails) => [...new Set(emails)]),
+      })
+      .strict()
+      .safeParse(request.body);
+    if (!input.success) {
+      next(input.error);
+      return;
+    }
+    const conversation = await prisma.conversation.findFirst({
+      where: { id, userId: request.auth!.user.id },
+      select: { id: true },
+    });
+    if (!conversation) {
+      response.status(404).json({
+        success: false,
+        error: { code: "CONVERSATION_NOT_FOUND", message: "Conversation not found." },
+        requestId: request.requestId,
+      });
+      return;
+    }
+
+    await prisma.$transaction(async (transaction) => {
+      await transaction.conversationShareEmail.deleteMany({ where: { conversationId: id } });
+      if (input.data.emails.length) {
+        await transaction.conversationShareEmail.createMany({
+          data: input.data.emails.map((email) => ({ conversationId: id, email })),
+        });
+      }
+    });
+    response.json({ success: true, data: { emails: input.data.emails } });
+  } catch (error) {
+    next(error);
+  }
+});
+
+conversationRouter.delete("/:id/share", requireCsrf, async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const conversation = await prisma.conversation.findFirst({
+      where: { id, userId: request.auth!.user.id },
+      select: { id: true },
+    });
+    if (!conversation) {
+      response.status(404).json({
+        success: false,
+        error: { code: "CONVERSATION_NOT_FOUND", message: "Conversation not found." },
+        requestId: request.requestId,
+      });
+      return;
+    }
+    await prisma.conversationShareEmail.deleteMany({ where: { conversationId: id } });
+    response.json({ success: true, data: { revoked: true } });
   } catch (error) {
     next(error);
   }

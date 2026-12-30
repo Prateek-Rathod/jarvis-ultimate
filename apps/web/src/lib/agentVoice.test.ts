@@ -5,6 +5,7 @@ import {
   getSearchContext,
   isYouTubePlaybackRequest,
   isSafeNavigationAddress,
+  shouldAutoResumeVoiceInput,
   shouldAutoOpenYouTubePlayback,
   refineSearchInstruction,
   transitionAgentVoiceState,
@@ -97,6 +98,14 @@ describe("Agent Mode search follow-ups", () => {
 });
 
 describe("Agent Mode voice state transitions", () => {
+  it("resumes only for active continuous conversation or wake-word standby", () => {
+    expect(shouldAutoResumeVoiceInput(true, false, true, false)).toBe(true);
+    expect(shouldAutoResumeVoiceInput(true, false, false, true)).toBe(true);
+    expect(shouldAutoResumeVoiceInput(true, true, true, false)).toBe(false);
+    expect(shouldAutoResumeVoiceInput(false, false, true, false)).toBe(false);
+    expect(shouldAutoResumeVoiceInput(true, false, false, false)).toBe(false);
+  });
+
   it("allows the voice conversation flow and rejects conflicting operations", () => {
     expect(transitionAgentVoiceState("idle", "requesting_permission")).toBe(
       "requesting_permission",
@@ -105,11 +114,17 @@ describe("Agent Mode voice state transitions", () => {
     expect(transitionAgentVoiceState("requesting_permission", "wake_listening")).toBe(
       "wake_listening",
     );
+    expect(transitionAgentVoiceState("requesting_permission", "processing")).toBe("processing");
+    expect(transitionAgentVoiceState("requesting_permission", "speaking")).toBe("speaking");
     expect(transitionAgentVoiceState("wake_listening", "activated")).toBe("activated");
     expect(transitionAgentVoiceState("activated", "processing")).toBe("processing");
     expect(transitionAgentVoiceState("speaking", "wake_listening")).toBe("wake_listening");
     expect(transitionAgentVoiceState("listening", "processing")).toBe("processing");
     expect(transitionAgentVoiceState("processing", "speaking")).toBe("speaking");
+    expect(transitionAgentVoiceState("processing", "requesting_permission")).toBe(
+      "requesting_permission",
+    );
+    expect(transitionAgentVoiceState("processing", "listening")).toBe("listening");
     expect(() => transitionAgentVoiceState("listening", "speaking")).toThrow(
       "Invalid Agent Mode voice transition",
     );

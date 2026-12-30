@@ -1,22 +1,32 @@
-﻿import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+﻿import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useSearchParams } from "react-router-dom";
 import {
+  Archive,
+  ArchiveRestore,
   AudioLines,
   Bot,
   Check,
   ChevronDown,
   Copy,
+  Ellipsis,
+  Link2,
   LoaderCircle,
   MessageSquarePlus,
   Mic,
   MicOff,
+  Pin,
+  Share2,
   Send,
   Square,
   StopCircle,
+  Trash2,
+  X,
 } from "lucide-react";
 import { apiRequest, ApiError, buildApiUrl, getCsrfToken } from "../../lib/api";
+import { setAssistantStatus } from "../../lib/assistantStatus";
 import { markdownToSpeech } from "../../lib/markdownToSpeech";
 import {
   applySpeechOptions,
@@ -35,7 +45,9 @@ const STREAM_REQUEST_TIMEOUT_MS = 130_000;
 
 export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
   const queryClient = useQueryClient();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedId = searchParams.get("conversation");
+  const [showArchived, setShowArchived] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
@@ -43,6 +55,11 @@ export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState("");
+  const [shareConversationId, setShareConversationId] = useState<string | null>(null);
+  const [shareEmailInput, setShareEmailInput] = useState("");
+  const [editedShareEmails, setEditedShareEmails] = useState<string[] | null>(null);
+  const [shareNotice, setShareNotice] = useState("");
   const abortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const transcriptSessionRef = useRef<VoiceTranscriptSession | null>(null);
@@ -54,9 +71,32 @@ export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
   const localMessageSequenceRef = useRef(0);
   const Recognition = getSpeechRecognitionConstructor();
 
+  useEffect(() => {
+    setAssistantStatus(
+      error
+        ? "error"
+        : listening
+          ? "listening"
+          : sending
+            ? "processing"
+            : speaking
+              ? "speaking"
+              : "ready",
+    );
+  }, [error, listening, sending, speaking]);
+
+  useEffect(() => () => setAssistantStatus("ready"), []);
+
   const conversationsQuery = useQuery({
-    queryKey: ["conversations"],
-    queryFn: () => apiRequest<Conversation[]>("/api/v1/conversations"),
+    queryKey: ["conversations", showArchived],
+    queryFn: () =>
+      apiRequest<Conversation[]>(`/api/v1/conversations${showArchived ? "?archived=true" : ""}`),
+  });
+  const shareQuery = useQuery({
+    queryKey: ["conversation-share", shareConversationId],
+    enabled: Boolean(shareConversationId),
+    queryFn: () =>
+      apiRequest<{ emails: string[] }>(`/api/v1/conversations/${shareConversationId}/share`),
   });
   const preferencesQuery = useQuery({
     queryKey: ["preferences"],
@@ -86,13 +126,158 @@ export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
     };
   }, []);
 
+  const updateConversation = useMutation({
+    mutationFn: ({
+      id,
+      update,
+    }: {
+      id: string;
+      update: { pinned?: boolean; archived?: boolean };
+    }) =>
+      apiRequest(`/api/v1/conversations/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify(update),
+      }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      setActionNotice("Conversation updated.");
+    },
+    onError: () => setActionNotice("The conversation could not be updated."),
+  });
+  const deleteConversation = useMutation({
+    mutationFn: (id: string) => apiRequest(`/api/v1/conversations/${id}`, { method: "DELETE" }),
+    onSuccess: async (_result, id) => {
+      if (id === activeConversationId) {
+        setMessages([]);
+        setSearchParams(
+          (current) => {
+            const next = new URLSearchParams(current);
+            next.delete("conversation");
+            return next;
+          },
+          { replace: true },
+        );
+      }
+      await queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      setActionNotice("Conversation deleted.");
+    },
+    onError: () => setActionNotice("The conversation could not be deleted."),
+  });
+  const saveShareEmails = useMutation({
+    mutationFn: ({ id, emails }: { id: string; emails: string[] }) =>
+      apiRequest<{ emails: string[] }>(`/api/v1/conversations/${id}/share`, {
+        method: "PUT",
+        body: JSON.stringify({ emails }),
+      }),
+    onSuccess: (result, variables) => {
+      queryClient.setQueryData(["conversation-share", variables.id], result);
+      setEditedShareEmails(null);
+      setShareNotice("Approved email access saved.");
+    },
+    onError: () => setShareNotice("Approved email access could not be saved."),
+  });
+  const revokeShareAccess = useMutation({
+    mutationFn: (id: string) =>
+      apiRequest(`/api/v1/conversations/${id}/share`, { method: "DELETE" }),
+    onSuccess: (_result, id) => {
+      queryClient.setQueryData(["conversation-share", id], { emails: [] });
+      setEditedShareEmails([]);
+      setShareNotice("All shared access has been revoked.");
+    },
+    onError: () => setShareNotice("Shared access could not be revoked."),
+  });
+
+  function selectConversation(id: string | null) {
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        if (id) next.set("conversation", id);
+        else next.delete("conversation");
+        return next;
+      },
+      { replace: true },
+    );
+  }
+
+  function openShareDialog(id: string) {
+    setShareConversationId(id);
+    setShareEmailInput("");
+    setEditedShareEmails(null);
+    setShareNotice("");
+  }
+
+  function updateApprovedEmails(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const email = shareEmailInput.trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setShareNotice("Enter a valid email address.");
+      return;
+    }
+    const currentEmails = editedShareEmails ?? shareQuery.data?.emails ?? [];
+    if (currentEmails.includes(email)) {
+      setShareNotice("That email already has access.");
+      return;
+    }
+    setEditedShareEmails([...currentEmails, email]);
+    setShareEmailInput("");
+    setShareNotice("Save access to apply this invitation.");
+  }
+
+  async function copyConversationLink(id: string, knownEmails?: string[]) {
+    try {
+      const emails =
+        knownEmails ??
+        (await apiRequest<{ emails: string[] }>(`/api/v1/conversations/${id}/share`)).emails;
+      if (!emails.length) {
+        openShareDialog(id);
+        setShareNotice("Approve at least one email before copying a share link.");
+        return;
+      }
+      const link = new URL(`/shared/${id}`, window.location.origin).toString();
+      await navigator.clipboard.writeText(link);
+      setActionNotice(
+        "Private share link copied. Only approved, Google-verified emails can open it.",
+      );
+      setShareNotice("Link copied. Only approved, Google-verified emails can open it.");
+    } catch {
+      setActionNotice("The share link could not be copied. Check clipboard permissions.");
+      setShareNotice("The share link could not be copied. Check clipboard permissions.");
+    }
+  }
+
+  async function shareConversationLink() {
+    if (!shareConversationId || !shareQuery.data?.emails.length) {
+      setShareNotice("Approve and save at least one email before sharing this link.");
+      return;
+    }
+    if (
+      editedShareEmails &&
+      JSON.stringify(editedShareEmails) !== JSON.stringify(shareQuery.data.emails)
+    ) {
+      setShareNotice("Save your email access changes before sharing the link.");
+      return;
+    }
+    const url = new URL(`/shared/${shareConversationId}`, window.location.origin).toString();
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: "Shared JARVIS conversation", url });
+        setShareNotice("Share sheet opened.");
+      } else {
+        await copyConversationLink(shareConversationId, shareQuery.data.emails);
+      }
+    } catch (cause) {
+      if (cause instanceof DOMException && cause.name === "AbortError") return;
+      setShareNotice("The conversation could not be shared. Try copying the link instead.");
+    }
+  }
+
   async function createConversation(clearMessages = true): Promise<string> {
     shouldAutoScrollRef.current = true;
     const conversation = await apiRequest<Conversation>("/api/v1/conversations", {
       method: "POST",
       body: JSON.stringify({}),
     });
-    setSelectedId(conversation.id);
+    selectConversation(conversation.id);
     if (clearMessages) setMessages([]);
     await queryClient.invalidateQueries({ queryKey: ["conversations"] });
     return conversation.id;
@@ -364,7 +549,33 @@ export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
     }
   }
 
+  function closeConversationMenu(event: MouseEvent<HTMLButtonElement>) {
+    event.currentTarget.closest("details")?.removeAttribute("open");
+  }
+
+  function requestConversationDelete(conversation: Conversation) {
+    if (window.confirm(`Delete “${conversation.title}”? This cannot be undone.`)) {
+      deleteConversation.mutate(conversation.id);
+    }
+  }
+
+  function toggleConversationArchive(conversation: Conversation) {
+    const archived = !showArchived;
+    updateConversation.mutate({
+      id: conversation.id,
+      update: { archived },
+    });
+    if (archived && conversation.id === activeConversationId) {
+      selectConversation(null);
+      setMessages([]);
+    }
+  }
+
   const visibleMessages = messages.length ? messages : (messagesQuery.data ?? []);
+  const approvedShareEmails = editedShareEmails ?? shareQuery.data?.emails ?? [];
+  const shareEmailsChanged =
+    editedShareEmails !== null &&
+    JSON.stringify(editedShareEmails) !== JSON.stringify(shareQuery.data?.emails ?? []);
 
   return (
     <div className={`assistant-page ${voiceMode ? "assistant-voice-mode" : ""}`}>
@@ -376,22 +587,37 @@ export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
           </div>
           <button
             className="icon-button"
-            onClick={() =>
+            onClick={() => {
+              setShowArchived(false);
               void createConversation().catch(() =>
                 setError("A new conversation could not be created."),
-              )
-            }
+              );
+            }}
             aria-label="New conversation"
           >
             <MessageSquarePlus size={17} />
           </button>
         </div>
         <button
+          className="conversation-archive-toggle"
+          type="button"
+          onClick={() => {
+            setShowArchived((current) => !current);
+            selectConversation(null);
+            setMessages([]);
+            setActionNotice("");
+          }}
+        >
+          {showArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+          {showArchived ? "Active chats" : "Archived"}
+        </button>
+        <button
           className="conversation-new"
           onClick={() =>
-            void createConversation().catch(() =>
-              setError("A new conversation could not be created."),
-            )
+            void (async () => {
+              setShowArchived(false);
+              await createConversation();
+            })().catch(() => setError("A new conversation could not be created."))
           }
         >
           <MessageSquarePlus size={15} /> New conversation
@@ -413,25 +639,95 @@ export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
             </div>
           )}
           {conversationsQuery.data?.map((conversation) => (
-            <button
-              key={conversation.id}
-              className={`conversation-item ${activeConversationId === conversation.id ? "conversation-item-active" : ""}`}
-              aria-current={activeConversationId === conversation.id ? "true" : undefined}
-              onClick={() => {
-                shouldAutoScrollRef.current = true;
-                setSelectedId(conversation.id);
-                setMessages([]);
-                setError("");
-              }}
-            >
-              <span className="conversation-item-dot" />
-              <span>{conversation.title}</span>
-            </button>
+            <div className="conversation-row" key={conversation.id}>
+              <button
+                className={`conversation-item ${activeConversationId === conversation.id ? "conversation-item-active" : ""}`}
+                aria-current={activeConversationId === conversation.id ? "true" : undefined}
+                onClick={() => {
+                  shouldAutoScrollRef.current = true;
+                  selectConversation(conversation.id);
+                  setMessages([]);
+                  setError("");
+                }}
+              >
+                {conversation.pinnedAt ? (
+                  <Pin className="conversation-item-pin" size={13} aria-label="Pinned" />
+                ) : (
+                  <span className="conversation-item-dot" />
+                )}
+                <span>{conversation.title}</span>
+              </button>
+              <details className="conversation-actions">
+                <summary aria-label={`Actions for ${conversation.title}`}>
+                  <Ellipsis size={17} />
+                </summary>
+                <div className="conversation-actions-menu">
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      closeConversationMenu(event);
+                      openShareDialog(conversation.id);
+                    }}
+                  >
+                    <Share2 size={15} /> Share with approved emails
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      closeConversationMenu(event);
+                      requestConversationDelete(conversation);
+                    }}
+                  >
+                    <Trash2 size={15} /> Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      closeConversationMenu(event);
+                      updateConversation.mutate({
+                        id: conversation.id,
+                        update: { pinned: !conversation.pinnedAt },
+                      });
+                    }}
+                  >
+                    <Pin size={15} /> {conversation.pinnedAt ? "Unpin" : "Pin"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      closeConversationMenu(event);
+                      toggleConversationArchive(conversation);
+                    }}
+                  >
+                    {showArchived ? <ArchiveRestore size={15} /> : <Archive size={15} />}
+                    {showArchived ? "Unarchive" : "Archive"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      closeConversationMenu(event);
+                      void copyConversationLink(conversation.id);
+                    }}
+                  >
+                    <Link2 size={15} /> Copy link
+                  </button>
+                </div>
+              </details>
+            </div>
           ))}
           {!conversationsQuery.isLoading && conversationsQuery.data?.length === 0 && (
-            <span className="conversation-hint">Your saved conversations will appear here.</span>
+            <span className="conversation-hint">
+              {showArchived
+                ? "No archived conversations."
+                : "Your saved conversations will appear here."}
+            </span>
           )}
         </div>
+        {actionNotice && (
+          <p className="conversation-action-notice" role="status">
+            {actionNotice}
+          </p>
+        )}
       </aside>
       <section className="chat-workspace">
         {voiceMode && (
@@ -696,6 +992,158 @@ export function AssistantPage({ voiceMode = false }: { voiceMode?: boolean }) {
           </p>
         </form>
       </section>
+      {shareConversationId && (
+        <div
+          className="share-dialog-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setShareConversationId(null);
+          }}
+        >
+          <section
+            className="conversation-share-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="share-dialog-title"
+          >
+            <header>
+              <div>
+                <span className="eyebrow">PRIVATE SHARING</span>
+                <h2 id="share-dialog-title">Share conversation</h2>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close sharing dialog"
+                onClick={() => setShareConversationId(null)}
+              >
+                <X size={17} />
+              </button>
+            </header>
+            <p className="share-dialog-description">
+              Only approved email addresses signed in with their verified Google account can open
+              this conversation.
+            </p>
+            {shareQuery.isLoading ? (
+              <p className="conversation-hint">Loading approved access…</p>
+            ) : shareQuery.isError ? (
+              <div className="inline-error" role="alert">
+                Access settings could not be loaded.
+                <button
+                  type="button"
+                  className="text-link"
+                  onClick={() => void shareQuery.refetch()}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <>
+                <ul className="share-email-list">
+                  {approvedShareEmails.map((email) => (
+                    <li key={email}>
+                      <span>{email}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${email} from approved access`}
+                        onClick={() =>
+                          setEditedShareEmails(
+                            approvedShareEmails.filter((approvedEmail) => approvedEmail !== email),
+                          )
+                        }
+                      >
+                        <X size={14} />
+                      </button>
+                    </li>
+                  ))}
+                  {!approvedShareEmails.length && (
+                    <li className="share-email-empty">No email addresses have access yet.</li>
+                  )}
+                </ul>
+                <form className="share-email-form" onSubmit={updateApprovedEmails}>
+                  <label htmlFor="share-email">Approve an email address</label>
+                  <div>
+                    <input
+                      id="share-email"
+                      type="email"
+                      autoComplete="email"
+                      maxLength={254}
+                      value={shareEmailInput}
+                      onChange={(event) => setShareEmailInput(event.target.value)}
+                      placeholder="name@example.com"
+                      required
+                    />
+                    <button className="secondary-button" type="submit">
+                      Add email
+                    </button>
+                  </div>
+                </form>
+                {shareNotice && (
+                  <p className="share-dialog-notice" role="status">
+                    {shareNotice}
+                  </p>
+                )}
+                <div className="share-dialog-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={
+                      !shareEmailsChanged ||
+                      saveShareEmails.isPending ||
+                      revokeShareAccess.isPending
+                    }
+                    onClick={() =>
+                      saveShareEmails.mutate({
+                        id: shareConversationId,
+                        emails: approvedShareEmails,
+                      })
+                    }
+                  >
+                    {saveShareEmails.isPending ? "Saving…" : "Save access"}
+                  </button>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={
+                      !shareQuery.data?.emails.length ||
+                      shareEmailsChanged ||
+                      shareQuery.isLoading ||
+                      shareQuery.isError
+                    }
+                    onClick={() => void shareConversationLink()}
+                  >
+                    <Share2 size={15} /> Share link
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={
+                      !shareQuery.data?.emails.length ||
+                      shareEmailsChanged ||
+                      shareQuery.isLoading ||
+                      shareQuery.isError
+                    }
+                    onClick={() =>
+                      void copyConversationLink(shareConversationId, shareQuery.data?.emails)
+                    }
+                  >
+                    <Link2 size={15} /> Copy link
+                  </button>
+                  {shareQuery.data?.emails.length ? (
+                    <button
+                      type="button"
+                      className="share-revoke-button"
+                      disabled={revokeShareAccess.isPending || saveShareEmails.isPending}
+                      onClick={() => revokeShareAccess.mutate(shareConversationId)}
+                    >
+                      Revoke all access
+                    </button>
+                  ) : null}
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 }

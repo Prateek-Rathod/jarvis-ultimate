@@ -49,6 +49,33 @@ AI_BASE_URL=https://api.openai.com/v1
 
 `AI_BASE_URL` may be left empty to use the OpenAI API URL. Keep all provider credentials on the server; do not prefix them with `VITE_`. When credentials are missing, the API returns `AI_PROVIDER_NOT_CONFIGURED` rather than a fabricated response.
 
+### Google OAuth setup
+
+Google authentication is optional. If `GOOGLE_CLIENT_ID` or `GOOGLE_CLIENT_SECRET` is missing, email/password authentication continues to work.
+
+Create a Google OAuth 2.0 Web application in Google Cloud Console, then set these values in the root `.env`:
+
+```dotenv
+GOOGLE_CLIENT_ID=your-google-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-google-client-secret
+GOOGLE_CALLBACK_URL=http://localhost:3001/api/v1/auth/google/callback
+```
+
+For local development, configure:
+
+- Authorized JavaScript origin: `http://localhost:5173`
+- Authorized redirect URI: `http://localhost:3001/api/v1/auth/google/callback`
+
+For production, use the deployed frontend origin as the JavaScript origin and the deployed API callback URL as the redirect URI, for example:
+
+```dotenv
+GOOGLE_CALLBACK_URL=https://api.example.com/api/v1/auth/google/callback
+```
+
+The API uses Google's authorization-code flow, verifies the ID token audience and issuer, requires a verified email, and reuses the existing HTTP-only server-side session cookie. OAuth state is stored in a short-lived HTTP-only `SameSite=Lax` cookie. Never expose `GOOGLE_CLIENT_SECRET` through `VITE_` variables.
+
+If Google sign-in reports that it is unavailable, confirm that all three Google variables are set and that the callback URI exactly matches Google Cloud Console. If the callback reports an invalid state, retry the sign-in flow; do not reuse an old OAuth URL.
+
 ## Developer commands
 
 | Command               | Purpose                                   |

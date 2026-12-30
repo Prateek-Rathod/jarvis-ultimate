@@ -19,6 +19,20 @@ const webOriginSchema = z
   }, "WEB_ORIGIN must be an HTTP(S) origin without a path, query, or credentials.")
   .transform((value) => new URL(value).origin);
 
+const optionalStringSchema = z.preprocess(
+  (value) => (value === "" ? undefined : value),
+  z.string().trim().min(1).optional(),
+);
+
+const optionalUrlSchema = z.preprocess(
+  (value) => (value === "" ? undefined : value),
+  z
+    .string()
+    .url()
+    .refine((value) => ["http:", "https:"].includes(new URL(value).protocol))
+    .optional(),
+);
+
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   WEB_ORIGIN: webOriginSchema.default("http://localhost:5173"),
@@ -42,6 +56,9 @@ const envSchema = z.object({
   AI_BASE_URL: z.string().url().optional().or(z.literal("")),
   AI_API_KEY: z.string().optional(),
   AI_MODEL: z.string().optional(),
+  GOOGLE_CLIENT_ID: optionalStringSchema,
+  GOOGLE_CLIENT_SECRET: optionalStringSchema,
+  GOOGLE_CALLBACK_URL: optionalUrlSchema,
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

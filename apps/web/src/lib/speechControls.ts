@@ -39,3 +39,39 @@ export function shouldSpeakResponse(
 export function cancelSpeech(synthesis: Pick<SpeechSynthesis, "cancel"> | undefined): void {
   synthesis?.cancel();
 }
+
+export function unlockSpeechSynthesis(
+  synthesis: Pick<SpeechSynthesis, "cancel" | "resume" | "speak"> | undefined,
+  utteranceFactory: (text: string) => SpeechSynthesisUtterance,
+  language: string,
+): void {
+  if (!synthesis) return;
+  synthesis.cancel();
+  synthesis.resume();
+  const utterance = utteranceFactory("\u200B");
+  utterance.lang = language;
+  utterance.volume = 0;
+  synthesis.speak(utterance);
+  synthesis.cancel();
+}
+
+export function waitForSpeechVoices(
+  synthesis: Pick<SpeechSynthesis, "getVoices" | "addEventListener" | "removeEventListener">,
+  timeoutMs = 1_200,
+): Promise<SpeechSynthesisVoice[]> {
+  const immediate = synthesis.getVoices();
+  if (immediate.length > 0) return Promise.resolve(immediate);
+
+  return new Promise((resolve) => {
+    const handleVoicesChanged = () => {
+      clearTimeout(timeoutId);
+      synthesis.removeEventListener("voiceschanged", handleVoicesChanged);
+      resolve(synthesis.getVoices());
+    };
+    const timeoutId = setTimeout(() => {
+      synthesis.removeEventListener("voiceschanged", handleVoicesChanged);
+      resolve(synthesis.getVoices());
+    }, timeoutMs);
+    synthesis.addEventListener("voiceschanged", handleVoicesChanged);
+  });
+}

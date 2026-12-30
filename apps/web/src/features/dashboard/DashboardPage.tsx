@@ -1,15 +1,24 @@
-import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, AudioLines, Check, CheckSquare, Clock3, Plus, Sparkles } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowRight,
+  CalendarDays,
+  Check,
+  CheckSquare,
+  Circle,
+  List,
+  Mic,
+  MoreVertical,
+  Plus,
+  Sparkles,
+  Star,
+  TriangleAlert,
+  Zap,
+} from "lucide-react";
 import { Link } from "react-router-dom";
 import { apiRequest } from "../../lib/api";
+import { readAgentVoicePreferences } from "../../lib/voicePreferences";
 import type { User } from "../../types";
-
-function greeting() {
-  const hour = new Date().getHours();
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
-}
+import { greeting } from "./greeting";
 
 interface DashboardSummary {
   openTasks: number;
@@ -25,32 +34,35 @@ interface DashboardSummary {
 }
 
 export function DashboardPage({ user }: { user: User }) {
+  const queryClient = useQueryClient();
   const summaryQuery = useQuery({
     queryKey: ["dashboard-summary"],
     queryFn: () => apiRequest<DashboardSummary>("/api/v1/dashboard/summary"),
   });
-  const summary = summaryQuery.data;
-  const today = new Date().toLocaleDateString(undefined, {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
+  const completeTask = useMutation({
+    mutationFn: (id: string) =>
+      apiRequest(`/api/v1/tasks/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "completed" }),
+      }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] }),
+        queryClient.invalidateQueries({ queryKey: ["tasks"] }),
+      ]);
+    },
   });
+  const summary = summaryQuery.data;
+  const wakePhrase = readAgentVoicePreferences().wakePhrase;
 
   return (
     <div className="dashboard-page">
       <section className="welcome-section">
-        <div>
-          <span className="eyebrow">
-            <span className="status-dot" /> PERSONAL WORKSPACE
-          </span>
+        <div className="welcome-copy">
           <h1>
-            {greeting()}, {user.displayName.split(" ")[0]}
-            <span className="greeting-period">.</span>
+            {greeting()}, <span className="welcome-name">{user.displayName.split(" ")[0]}.</span>
           </h1>
-          <p>
-            {today} <span className="welcome-divider">·</span> Here’s your space to think clearly
-            and move forward.
-          </p>
+          <p>Ready to turn your ideas into action?</p>
         </div>
         <Link className="primary-button welcome-action" to="/voice">
           <Sparkles size={16} /> Ask JARVIS <ArrowRight size={15} />
@@ -65,31 +77,31 @@ export function DashboardPage({ user }: { user: User }) {
             <span className="stat-label">OPEN TASKS</span>
           </div>
           <strong className="stat-value">
-            {summaryQuery.isLoading ? "—" : summary?.openTasks}
+            {summaryQuery.isLoading || summaryQuery.isError ? "—" : summary?.openTasks}
           </strong>
           <span className="stat-caption">Across your workspace</span>
         </article>
         <article className="stat-card">
           <div className="stat-top">
             <span className="stat-icon stat-icon-red">
-              <Clock3 size={17} />
+              <TriangleAlert size={20} />
             </span>
             <span className="stat-label">OVERDUE</span>
           </div>
           <strong className="stat-value">
-            {summaryQuery.isLoading ? "—" : summary?.overdueTasks}
+            {summaryQuery.isLoading || summaryQuery.isError ? "—" : summary?.overdueTasks}
           </strong>
           <span className="stat-caption">Tasks past their due date</span>
         </article>
         <article className="stat-card">
           <div className="stat-top">
             <span className="stat-icon stat-icon-amber">
-              <Sparkles size={17} />
+              <Star size={20} fill="currentColor" />
             </span>
             <span className="stat-label">HIGH PRIORITY</span>
           </div>
           <strong className="stat-value">
-            {summaryQuery.isLoading ? "—" : summary?.highPriorityTasks}
+            {summaryQuery.isLoading || summaryQuery.isError ? "—" : summary?.highPriorityTasks}
           </strong>
           <span className="stat-caption">Needs your attention</span>
         </article>
@@ -101,7 +113,7 @@ export function DashboardPage({ user }: { user: User }) {
             <span className="stat-label">COMPLETED</span>
           </div>
           <strong className="stat-value">
-            {summaryQuery.isLoading ? "—" : summary?.completedTasks}
+            {summaryQuery.isLoading || summaryQuery.isError ? "—" : summary?.completedTasks}
           </strong>
           <span className="stat-caption">Tasks finished</span>
         </article>
@@ -109,9 +121,9 @@ export function DashboardPage({ user }: { user: User }) {
       <section className="dashboard-columns">
         <article className="panel task-preview">
           <div className="panel-heading">
-            <div>
-              <span className="panel-kicker">YOUR PRIORITIES</span>
-              <h2>Open tasks</h2>
+            <div className="dashboard-panel-title">
+              <List size={23} strokeWidth={2.5} />
+              <h2>Open Tasks</h2>
             </div>
             <Link to="/tasks" className="text-link">
               View all <ArrowRight size={14} />
@@ -131,18 +143,34 @@ export function DashboardPage({ user }: { user: User }) {
             <ul className="task-preview-list">
               {summary.recentTasks.map((task) => (
                 <li key={task.id}>
-                  <span className={`task-priority priority-${task.priority}`} />
+                  <button
+                    className="task-preview-check"
+                    type="button"
+                    aria-label={`Complete ${task.title}`}
+                    title="Complete task"
+                    disabled={completeTask.isPending}
+                    onClick={() => completeTask.mutate(task.id)}
+                  >
+                    <Circle size={17} />
+                  </button>
                   <div className="task-preview-copy">
                     <strong>{task.title}</strong>
-                    <span>
-                      {task.dueAt
-                        ? `Due ${new Date(task.dueAt).toLocaleDateString()}`
-                        : "No due date"}
-                    </span>
                   </div>
+                  <span className="task-preview-due">
+                    <CalendarDays size={15} />
+                    {task.dueAt ? new Date(task.dueAt).toLocaleDateString() : "No due date"}
+                  </span>
                   <span className={`priority-tag priority-tag-${task.priority}`}>
                     {task.priority}
                   </span>
+                  <details className="task-preview-menu">
+                    <summary aria-label={`More actions for ${task.title}`}>
+                      <MoreVertical size={17} />
+                    </summary>
+                    <div>
+                      <Link to="/tasks">Manage in Tasks</Link>
+                    </div>
+                  </details>
                 </li>
               ))}
             </ul>
@@ -158,40 +186,32 @@ export function DashboardPage({ user }: { user: User }) {
               </Link>
             </div>
           )}
+          {completeTask.isError && (
+            <div className="inline-error" role="alert">
+              Could not complete that task. Try again from the Tasks page.
+            </div>
+          )}
         </article>
         <article className="panel quick-panel">
           <div className="panel-heading">
-            <div>
-              <span className="panel-kicker">QUICK ACCESS</span>
-              <h2>Start something</h2>
+            <div className="dashboard-panel-title">
+              <Zap size={23} fill="currentColor" />
+              <h2>Quick Access</h2>
             </div>
           </div>
-          <div className="quick-actions">
-            <Link to="/voice" className="quick-action">
-              <span className="quick-action-icon quick-violet">
-                <AudioLines size={17} />
+          <div className="quick-voice-action">
+            <Link to="/agent" className="quick-mic-link" aria-label="Open JARVIS microphone">
+              <span className="quick-mic-rings" aria-hidden="true" />
+              <span className="quick-mic-orb">
+                <Mic size={23} />
               </span>
-              <span>
-                <strong>Talk to JARVIS</strong>
-                <small>Speak or type naturally</small>
-              </span>
-              <ArrowRight size={15} />
             </Link>
-            <Link to="/tasks" className="quick-action">
-              <span className="quick-action-icon quick-green">
-                <Plus size={17} />
-              </span>
-              <span>
-                <strong>Create a task</strong>
-                <small>Capture your next step</small>
-              </span>
-              <ArrowRight size={15} />
-            </Link>
+            <strong>Talk to JARVIS</strong>
+            <span className="quick-voice-instruction">Say “{wakePhrase}” or click the mic</span>
           </div>
-          <div className="quick-note">
-            <Sparkles size={14} />
-            <span>Your conversations and tasks are saved to your account.</span>
-          </div>
+          <Link to="/tasks" className="quick-create-task">
+            <Plus size={18} /> Create a task
+          </Link>
         </article>
       </section>
     </div>

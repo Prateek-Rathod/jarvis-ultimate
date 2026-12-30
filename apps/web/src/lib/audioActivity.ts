@@ -4,6 +4,24 @@ export interface AudioActivityRuntime {
   cancelFrame: (handle: number) => void;
 }
 
+export function getMicrophoneErrorMessage(errorName: string): string {
+  switch (errorName) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "Microphone access was denied. Allow microphone access in your browser and Windows privacy settings, then try again.";
+    case "NotFoundError":
+      return "No microphone was found. Connect a microphone or select one in Windows sound settings.";
+    case "NotReadableError":
+      return "The microphone is busy or unavailable. Close other apps using it, then try again.";
+    case "OverconstrainedError":
+      return "No microphone matched the requested settings. Select another microphone and try again.";
+    case "AbortError":
+      return "The microphone request was cancelled. Start the voice call again.";
+    default:
+      return "The microphone could not be started. Check browser permissions and Windows microphone settings.";
+  }
+}
+
 const browserAudioRuntime: AudioActivityRuntime = {
   createContext: () => {
     if (!window.AudioContext) throw new Error("Web Audio is not supported in this browser.");

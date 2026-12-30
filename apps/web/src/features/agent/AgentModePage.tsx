@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -13,6 +13,7 @@ import {
   MicOff,
   PhoneOff,
   RotateCw,
+  Send,
   ShieldCheck,
   Square,
   Trash2,
@@ -22,8 +23,9 @@ import {
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { apiRequest } from "../../lib/api";
-import { monitorMicrophoneActivity } from "../../lib/audioActivity";
+import { apiRequest, ApiError } from "../../lib/api";
+import { setAssistantStatus, type AssistantStatus } from "../../lib/assistantStatus";
+import { getMicrophoneErrorMessage, monitorMicrophoneActivity } from "../../lib/audioActivity";
 import { streamAgentConversation } from "../../lib/agentConversation";
 import {
   classifyAgentUtterance,
@@ -32,25 +34,39 @@ import {
   isSafeNavigationAddress,
   refineSearchInstruction,
   shouldAutoOpenYouTubePlayback,
+  shouldAutoResumeVoiceInput,
   transitionAgentVoiceState,
   type AgentVoiceState,
   type AgentSearchContext,
 } from "../../lib/agentVoice";
 import { markdownToSpeech } from "../../lib/markdownToSpeech";
-import ArmoredSuit from "./ArmoredSuit";
-import { applySpeechOptions, cancelSpeech, resolveSpeechOptions } from "../../lib/speechControls";
+import { logVoiceDiagnostic } from "../../lib/voiceDiagnostics";
+import { AgentEnergyField } from "./AgentEnergyField";
 import {
+  applySpeechOptions,
+  cancelSpeech,
+  resolveSpeechOptions,
+  unlockSpeechSynthesis,
+  waitForSpeechVoices,
+} from "../../lib/speechControls";
+import {
+  getSpeechRecognitionRetryDelay,
   getSpeechRecognitionConstructor,
+  getSpeechRecognitionErrorMessage,
+  shouldRetrySpeechRecognition,
   type SpeechRecognitionLike,
 } from "../../lib/speechRecognition";
 import { VoiceTranscriptSession } from "../../lib/voiceTranscript";
+import { readAgentVoicePreferences } from "../../lib/voicePreferences";
 import {
   FinalTranscriptDeduplicator,
   getFinalTranscripts,
+  isVoiceStandbyCommand,
   resolveWakeCommand,
 } from "../../lib/wakeWord";
 import type {
   AgentCapabilities,
+  AgentSession,
   AgentTask,
   AgentTaskStatus,
   Task,
@@ -62,18 +78,18 @@ const AGENT_CAPABILITIES_KEY = ["agent-capabilities"];
 const TASKS_KEY = ["tasks"];
 const activeStatuses: AgentTaskStatus[] = ["queued", "planning", "running", "awaiting_approval"];
 
-const stateLabels: Record<AgentVoiceState, string> = {
-  idle: "SYSTEM STANDBY",
-  requesting_permission: "MICROPHONE ACCESS",
-  wake_listening: "WAKE WORD ACTIVE",
-  activated: "JARVIS ACTIVATED",
-  listening: "LISTENING",
-  processing: "PROCESSING REQUEST",
-  awaiting_clarification: "AWAITING CONFIRMATION",
-  executing: "EXECUTING ACTION",
-  speaking: "JARVIS SPEAKING",
-  interrupted: "RESPONSE INTERRUPTED",
-  error: "SYSTEM ALERT",
+const assistantStatusByVoiceState: Record<AgentVoiceState, AssistantStatus> = {
+  idle: "ready",
+  requesting_permission: "requesting_permission",
+  wake_listening: "standby",
+  activated: "listening",
+  listening: "listening",
+  processing: "processing",
+  awaiting_clarification: "processing",
+  executing: "executing",
+  speaking: "speaking",
+  interrupted: "ready",
+  error: "error",
 };
 
 const statusLabels: Record<AgentTaskStatus, string> = {
@@ -173,11 +189,13 @@ export function AgentModePage() {
   const [latestUtterance, setLatestUtterance] = useState("");
   const [transcriptPreview, setTranscriptPreview] = useState("");
   const [response, setResponse] = useState("");
+  const [textInstruction, setTextInstruction] = useState("");
   const [progress, setProgress] = useState("");
   const [muted, setMuted] = useState(false);
   const [microphoneMuted, setMicrophoneMuted] = useState(false);
   const [callActive, setCallActive] = useState(false);
   const [handsFree, setHandsFree] = useState(false);
+  const [continuousConversation, setContinuousConversation] = useState(false);
   const [awaitingWakeCommand, setAwaitingWakeCommand] = useState(false);
   const [recognitionActive, setRecognitionActive] = useState(false);
   const [microphonePermission, setMicrophonePermission] = useState<
@@ -197,22 +215,25 @@ export function AgentModePage() {
   const microphoneMutedRef = useRef(false);
   const callActiveRef = useRef(false);
   const handsFreeRef = useRef(false);
-  const microphoneLevelRef = useRef(0);
+  const continuousConversationRef = useRef(false);
   const wakeCommandPendingRef = useRef(false);
+  const pendingListeningResumeRef = useRef<number | null>(null);
   const wakeDeduplicatorRef = useRef(new FinalTranscriptDeduplicator());
   const callSessionIdRef = useRef(0);
+  const agentSessionIdRef = useRef<string | null>(null);
   const transcriptSequenceRef = useRef(0);
   const silenceAttemptsRef = useRef(0);
   const recognitionRetriesRef = useRef(0);
   const taskRequestsRef = useRef(new Set<string>());
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const startListeningRef = useRef<() => void>(() => {});
   const transcriptSessionRef = useRef<VoiceTranscriptSession | null>(null);
   const microphoneStreamRef = useRef<MediaStream | null>(null);
+  const microphoneLevelRef = useRef(0);
   const stopAudioMonitorRef = useRef<(() => void) | null>(null);
   const recognitionRestartRef = useRef<number | null>(null);
   const successPulseTimeoutRef = useRef<number | null>(null);
   const wakeActivationTimeoutRef = useRef<number | null>(null);
-  const coreRef = useRef<HTMLDivElement | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   const requestKeysRef = useRef(new Map<string, string>());
   const lastSearchRef = useRef<AgentSearchContext | null>(null);
@@ -220,6 +241,8 @@ export function AgentModePage() {
   const taskCreationPrefixRef = useRef("");
   const pendingSongSearchRef = useRef(false);
   const speechSequenceRef = useRef(0);
+  const speechStartWatchdogRef = useRef<number | null>(null);
+  const speechCompletionWatchdogRef = useRef<number | null>(null);
   const activeOperationRef = useRef(false);
   const activeOperationTypeRef = useRef<"conversation" | "agent" | "task" | null>(null);
   const conversationAbortRef = useRef<AbortController | null>(null);
@@ -227,6 +250,7 @@ export function AgentModePage() {
   const openedNavigationRef = useRef(new Set<string>());
   const activityRequestsRef = useRef(new Set<string>());
   const Recognition = getSpeechRecognitionConstructor();
+  const voiceModePreferencesRef = useRef(readAgentVoicePreferences());
 
   function updateWakeCommandPending(pending: boolean) {
     wakeCommandPendingRef.current = pending;
@@ -254,6 +278,7 @@ export function AgentModePage() {
 
   function moveState(next: AgentVoiceState) {
     setVoiceState((current) => transitionAgentVoiceState(current, next));
+    setAssistantStatus(assistantStatusByVoiceState[next]);
   }
 
   function pulseSuccess() {
@@ -296,16 +321,13 @@ export function AgentModePage() {
     });
     microphoneStreamRef.current = null;
     microphoneLevelRef.current = 0;
-    coreRef.current?.style.setProperty("--voice-scale", "0.25");
-    coreRef.current?.style.setProperty("--voice-opacity", "0.22");
-    coreRef.current?.style.setProperty("--core-scale", "1");
-    coreRef.current?.style.setProperty("--voice-glow", "5px");
   }, [stopRecognition]);
 
   useEffect(
     () => () => {
       callActiveRef.current = false;
       callSessionIdRef.current += 1;
+      setAssistantStatus("ready");
       releaseMicrophone();
       if (successPulseTimeoutRef.current !== null) {
         window.clearTimeout(successPulseTimeoutRef.current);
@@ -313,9 +335,41 @@ export function AgentModePage() {
       conversationAbortRef.current?.abort();
       speechSequenceRef.current += 1;
       cancelSpeech(window.speechSynthesis);
+      if (speechStartWatchdogRef.current !== null) {
+        window.clearTimeout(speechStartWatchdogRef.current);
+        speechStartWatchdogRef.current = null;
+      }
+      if (speechCompletionWatchdogRef.current !== null) {
+        window.clearTimeout(speechCompletionWatchdogRef.current);
+        speechCompletionWatchdogRef.current = null;
+      }
     },
     [releaseMicrophone],
   );
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      const synthesis = "speechSynthesis" in window ? window.speechSynthesis : undefined;
+      if (synthesis?.paused) {
+        synthesis.resume();
+      }
+      if (
+        !callActiveRef.current ||
+        microphoneMutedRef.current ||
+        activeOperationRef.current ||
+        recognitionRef.current ||
+        synthesis?.speaking ||
+        synthesis?.pending ||
+        (!continuousConversationRef.current && !handsFreeRef.current)
+      ) {
+        return;
+      }
+      startListeningRef.current();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, []);
 
   function appendTranscript(speaker: TranscriptTurn["speaker"], text: string) {
     const entry = { id: ++transcriptSequenceRef.current, speaker, text };
@@ -326,21 +380,38 @@ export function AgentModePage() {
     if (
       !callActiveRef.current ||
       callSessionIdRef.current !== sessionId ||
-      microphoneMutedRef.current ||
-      (!handsFreeRef.current && !force)
+      !(
+        shouldAutoResumeVoiceInput(
+          callActiveRef.current,
+          microphoneMutedRef.current,
+          continuousConversationRef.current,
+          handsFreeRef.current,
+        ) ||
+        (force && callActiveRef.current && !microphoneMutedRef.current)
+      )
     ) {
       return;
     }
     if (recognitionRestartRef.current !== null) {
       window.clearTimeout(recognitionRestartRef.current);
-    }
-    recognitionRestartRef.current = window.setTimeout(() => {
       recognitionRestartRef.current = null;
-      startListening();
-    }, 350);
+    }
+    if (activeOperationRef.current) {
+      pendingListeningResumeRef.current = sessionId;
+      return;
+    }
+    pendingListeningResumeRef.current = null;
+    startListening();
   }
 
-  function speakResponse(
+  function resumePendingListening(sessionId: number) {
+    if (pendingListeningResumeRef.current === sessionId && !activeOperationRef.current) {
+      pendingListeningResumeRef.current = null;
+      resumeListeningAfterResponse(sessionId);
+    }
+  }
+
+  async function speakResponse(
     message: string,
     returnTo: AgentVoiceState = "idle",
     resumeAfterSpeech = true,
@@ -354,7 +425,11 @@ export function AgentModePage() {
     const plainText = markdownToSpeech(message);
     if (plainText) appendTranscript("jarvis", plainText);
     const sessionId = callSessionIdRef.current;
-    if (mutedRef.current || !message.trim()) {
+    if (
+      mutedRef.current ||
+      !voiceModePreferencesRef.current.spokenResponsesEnabled ||
+      !message.trim()
+    ) {
       moveState(returnTo);
       if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
       return;
@@ -364,49 +439,152 @@ export function AgentModePage() {
         "Spoken responses are unavailable in this browser. The response is shown on screen.",
       );
       moveState("error");
+      if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
       return;
     }
 
     const spokenText = plainText;
     if (!spokenText) {
       moveState("idle");
+      if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
       return;
     }
-    cancelSpeech(window.speechSynthesis);
     const sequence = ++speechSequenceRef.current;
+    if (speechStartWatchdogRef.current !== null) {
+      window.clearTimeout(speechStartWatchdogRef.current);
+      speechStartWatchdogRef.current = null;
+    }
+    if (speechCompletionWatchdogRef.current !== null) {
+      window.clearTimeout(speechCompletionWatchdogRef.current);
+      speechCompletionWatchdogRef.current = null;
+    }
+    if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+      cancelSpeech(window.speechSynthesis);
+    }
     const utterance = new SpeechSynthesisUtterance(spokenText);
+    utterance.lang = navigator.language;
+    utterance.volume = 1;
     const preferences = preferencesQuery.data ?? {
       speechVoice: null,
       speechRate: 1,
       speechPitch: 1,
     };
-    applySpeechOptions(
-      utterance,
-      resolveSpeechOptions(preferences, window.speechSynthesis.getVoices(), navigator.language),
-    );
+    const voices = await waitForSpeechVoices(window.speechSynthesis);
+    if (
+      sequence !== speechSequenceRef.current ||
+      callSessionIdRef.current !== sessionId ||
+      !callActiveRef.current
+    ) {
+      return;
+    }
+    applySpeechOptions(utterance, resolveSpeechOptions(preferences, voices, navigator.language));
+    logVoiceDiagnostic("speech.queued", { textLength: spokenText.length });
     utterance.onstart = () => {
-      if (sequence === speechSequenceRef.current) moveState("speaking");
+      if (sequence === speechSequenceRef.current) {
+        logVoiceDiagnostic("speech.started");
+        if (speechStartWatchdogRef.current !== null) {
+          window.clearTimeout(speechStartWatchdogRef.current);
+          speechStartWatchdogRef.current = null;
+        }
+        if (speechCompletionWatchdogRef.current !== null) {
+          window.clearTimeout(speechCompletionWatchdogRef.current);
+        }
+        speechCompletionWatchdogRef.current = window.setTimeout(() => {
+          if (sequence !== speechSequenceRef.current) return;
+          speechCompletionWatchdogRef.current = null;
+          logVoiceDiagnostic("speech.completion_timeout");
+          speechSequenceRef.current += 1;
+          cancelSpeech(window.speechSynthesis);
+          setBusy(false);
+          setConversationBusy(false);
+          setVoiceError("Speech playback stalled. You can still read the response here.");
+          moveState("error");
+          if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
+        }, 120_000);
+        setBusy(false);
+        setConversationBusy(false);
+        moveState("speaking");
+      }
     };
     utterance.onend = () => {
       if (sequence === speechSequenceRef.current) {
+        logVoiceDiagnostic("speech.completed");
+        if (speechStartWatchdogRef.current !== null) {
+          window.clearTimeout(speechStartWatchdogRef.current);
+          speechStartWatchdogRef.current = null;
+        }
+        if (speechCompletionWatchdogRef.current !== null) {
+          window.clearTimeout(speechCompletionWatchdogRef.current);
+          speechCompletionWatchdogRef.current = null;
+        }
+        setBusy(false);
+        setConversationBusy(false);
         moveState(returnTo);
         if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
       }
     };
-    utterance.onerror = () => {
+    utterance.onerror = (event) => {
       if (sequence === speechSequenceRef.current) {
-        setVoiceError("JARVIS could not play the spoken response. You can still read it here.");
+        logVoiceDiagnostic("speech.error", { code: event.error });
+        if (speechStartWatchdogRef.current !== null) {
+          window.clearTimeout(speechStartWatchdogRef.current);
+          speechStartWatchdogRef.current = null;
+        }
+        if (speechCompletionWatchdogRef.current !== null) {
+          window.clearTimeout(speechCompletionWatchdogRef.current);
+          speechCompletionWatchdogRef.current = null;
+        }
+        setBusy(false);
+        setConversationBusy(false);
+        setVoiceError(
+          event.error === "interrupted"
+            ? "Speech playback was interrupted. You can still read the response here."
+            : "JARVIS could not play the spoken response. You can still read it here.",
+        );
         moveState("error");
         if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
       }
     };
-    window.speechSynthesis.speak(utterance);
+    speechStartWatchdogRef.current = window.setTimeout(() => {
+      if (sequence !== speechSequenceRef.current) return;
+      speechStartWatchdogRef.current = null;
+      logVoiceDiagnostic("speech.start_timeout");
+      speechSequenceRef.current += 1;
+      cancelSpeech(window.speechSynthesis);
+      setBusy(false);
+      setConversationBusy(false);
+      setVoiceError("Speech playback did not start. You can still read the response here.");
+      moveState("error");
+      if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
+    }, 12_000);
+    window.speechSynthesis.resume();
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      logVoiceDiagnostic("speech.error", { code: "speak_failed" });
+      speechSequenceRef.current += 1;
+      if (speechStartWatchdogRef.current !== null) {
+        window.clearTimeout(speechStartWatchdogRef.current);
+        speechStartWatchdogRef.current = null;
+      }
+      if (speechCompletionWatchdogRef.current !== null) {
+        window.clearTimeout(speechCompletionWatchdogRef.current);
+        speechCompletionWatchdogRef.current = null;
+      }
+      setBusy(false);
+      setConversationBusy(false);
+      setVoiceError("JARVIS could not start the spoken response. You can still read it here.");
+      moveState("error");
+      if (resumeAfterSpeech) resumeListeningAfterResponse(sessionId);
+    }
   }
 
   async function askAssistant(message: string, context: string | undefined, sessionId: number) {
     activeOperationTypeRef.current = "conversation";
     setConversationBusy(true);
     setProgress("Thinking…");
+    const startedAt = performance.now();
+    logVoiceDiagnostic("conversation.requested", { textLength: message.length });
     const controller = new AbortController();
     let timedOut = false;
     conversationAbortRef.current = controller;
@@ -426,17 +604,25 @@ export function AgentModePage() {
       });
       if (callSessionIdRef.current !== sessionId) return;
       conversationIdRef.current = result.conversationId;
+      logVoiceDiagnostic("conversation.response", {
+        durationMs: Math.round(performance.now() - startedAt),
+        textLength: result.response.length,
+      });
       if (!result.response.trim()) {
         speakResponse("I didn’t receive a response. Please try again.");
         return;
       }
       speakResponse(result.response);
-      await Promise.all([
+      void Promise.all([
         queryClient.invalidateQueries({ queryKey: ["conversations"] }),
         queryClient.invalidateQueries({ queryKey: ["messages", result.conversationId] }),
       ]);
     } catch {
       if (callSessionIdRef.current !== sessionId) return;
+      logVoiceDiagnostic("conversation.failed", {
+        code: controller.signal.aborted ? (timedOut ? "timeout" : "aborted") : "request_failed",
+        durationMs: Math.round(performance.now() - startedAt),
+      });
       if (controller.signal.aborted) {
         if (timedOut) {
           setVoiceError("The AI response timed out. You can try your request again.");
@@ -449,6 +635,7 @@ export function AgentModePage() {
         setVoiceError("I couldn’t connect to JARVIS. Please try again.");
         moveState("error");
       }
+      resumeListeningAfterResponse(sessionId);
     } finally {
       window.clearTimeout(timeoutId);
       if (conversationAbortRef.current === controller) conversationAbortRef.current = null;
@@ -485,20 +672,24 @@ export function AgentModePage() {
         method: "PATCH",
         body: JSON.stringify({ status: "completed" }),
       });
+      logVoiceDiagnostic("task.execution_completed", { code: "completed" });
       await queryClient.invalidateQueries({ queryKey: TASKS_KEY });
       if (callSessionIdRef.current !== sessionId) return;
       pulseSuccess();
       speakResponse(`I marked “${updated.title}” as completed.`);
     } catch {
       if (callSessionIdRef.current !== sessionId) return;
+      logVoiceDiagnostic("task.execution_failed", { code: "complete_failed" });
       setVoiceError("I couldn’t update that task. Please try again.");
       moveState("error");
+      resumeListeningAfterResponse(sessionId);
     } finally {
       taskRequestsRef.current.delete(task.id);
       if (callSessionIdRef.current === sessionId) {
         activeOperationRef.current = false;
         activeOperationTypeRef.current = null;
         setBusy(false);
+        resumePendingListening(sessionId);
       }
     }
   }
@@ -515,20 +706,24 @@ export function AgentModePage() {
     setProgress("Deleting task…");
     try {
       await apiRequest<{ deleted: boolean }>(`/api/v1/tasks/${task.id}`, { method: "DELETE" });
+      logVoiceDiagnostic("task.execution_completed", { code: "deleted" });
       await queryClient.invalidateQueries({ queryKey: TASKS_KEY });
       if (callSessionIdRef.current !== sessionId) return;
       pulseSuccess();
       speakResponse(`I deleted the task “${task.title}”.`);
     } catch {
       if (callSessionIdRef.current !== sessionId) return;
+      logVoiceDiagnostic("task.execution_failed", { code: "delete_failed" });
       setVoiceError("I couldn’t delete that task. Please try again.");
       moveState("error");
+      resumeListeningAfterResponse(sessionId);
     } finally {
       taskRequestsRef.current.delete(task.id);
       if (callSessionIdRef.current === sessionId) {
         activeOperationRef.current = false;
         activeOperationTypeRef.current = null;
         setBusy(false);
+        resumePendingListening(sessionId);
       }
     }
   }
@@ -538,9 +733,33 @@ export function AgentModePage() {
     if (!cleanUtterance || !callActiveRef.current || activeOperationRef.current) {
       return;
     }
+
     const sessionId = callSessionIdRef.current;
+    if (continuousConversationRef.current && isVoiceStandbyCommand(cleanUtterance)) {
+      if (!voiceModePreferencesRef.current.wakeWordEnabled) {
+        setVoiceNotice(
+          "Wake-word standby is disabled in Settings. Use the microphone button to stop the conversation.",
+        );
+        if (!microphoneMutedRef.current) startListening();
+        return;
+      }
+      logVoiceDiagnostic("conversation.standby");
+      continuousConversationRef.current = false;
+      setContinuousConversation(false);
+      handsFreeRef.current = true;
+      setHandsFree(true);
+      updateWakeCommandPending(false);
+      wakeDeduplicatorRef.current.clear();
+      stopRecognition();
+      const wakePhrase = voiceModePreferencesRef.current.wakePhrase;
+      setVoiceNotice(`Waiting for "${wakePhrase}".`);
+      speakResponse(`Okay, boss. I’ll wait for “${wakePhrase}”.`, "wake_listening");
+      return;
+    }
+
     silenceAttemptsRef.current = 0;
     activeOperationRef.current = true;
+    logVoiceDiagnostic("command.submitted", { textLength: cleanUtterance.length });
     setBusy(true);
     setLatestUtterance(cleanUtterance);
     appendTranscript("you", cleanUtterance);
@@ -548,6 +767,17 @@ export function AgentModePage() {
     setVoiceError("");
     setProgress("Thinking…");
     moveState("processing");
+    const agentSessionId = agentSessionIdRef.current;
+    if (agentSessionId) {
+      void apiRequest(`/api/v1/agent/sessions/${agentSessionId}/instructions`, {
+        method: "POST",
+        body: JSON.stringify({ instruction: cleanUtterance }),
+      }).catch(() => {
+        if (callSessionIdRef.current === sessionId) {
+          setVoiceNotice("The session context could not be saved.");
+        }
+      });
+    }
 
     const taskFollowUp = lastTaskCreationRef.current
       ? getTaskCreationFollowUp(cleanUtterance)
@@ -570,8 +800,12 @@ export function AgentModePage() {
         const task = await apiRequest<AgentTask>("/api/v1/agent/tasks", {
           method: "POST",
           headers: { "Idempotency-Key": key },
-          body: JSON.stringify({ instruction }),
+          body: JSON.stringify({
+            instruction,
+            sessionId: agentSessionIdRef.current ?? undefined,
+          }),
         });
+        logVoiceDiagnostic("task.execution_completed", { code: task.status });
         requestKeysRef.current.delete(instruction);
         await queryClient.invalidateQueries({ queryKey: AGENT_TASKS_KEY });
         if (callSessionIdRef.current !== sessionId) return;
@@ -589,19 +823,25 @@ export function AgentModePage() {
         }
       } catch {
         if (callSessionIdRef.current !== sessionId) return;
+        logVoiceDiagnostic("task.execution_failed", { code: "follow_up_failed" });
         setVoiceError("I couldn’t create the follow-up task. Please try again.");
         moveState("error");
+        resumeListeningAfterResponse(sessionId);
       } finally {
         if (callSessionIdRef.current === sessionId) {
           activeOperationRef.current = false;
           activeOperationTypeRef.current = null;
           setBusy(false);
+          resumePendingListening(sessionId);
         }
       }
       return;
     }
 
     const initialIntent = classifyAgentUtterance(cleanUtterance);
+    if (initialIntent.type !== "conversation") {
+      logVoiceDiagnostic("task.execution_started", { textLength: cleanUtterance.length });
+    }
     const clarifiedSong = pendingSongSearchRef.current && initialIntent.type === "conversation";
     if (pendingSongSearchRef.current) pendingSongSearchRef.current = false;
     if (
@@ -618,6 +858,7 @@ export function AgentModePage() {
     const refinement =
       lastSearchRef.current && refineSearchInstruction(lastSearchRef.current, cleanUtterance);
     if (refinement) {
+      logVoiceDiagnostic("task.execution_started", { textLength: refinement.length });
       try {
         moveState("executing");
         setProgress("Refining search…");
@@ -625,8 +866,12 @@ export function AgentModePage() {
         const task = await apiRequest<AgentTask>("/api/v1/agent/tasks", {
           method: "POST",
           headers: { "Idempotency-Key": key },
-          body: JSON.stringify({ instruction: refinement }),
+          body: JSON.stringify({
+            instruction: refinement,
+            sessionId: agentSessionIdRef.current ?? undefined,
+          }),
         });
+        logVoiceDiagnostic("task.execution_completed", { code: task.status });
         await queryClient.invalidateQueries({ queryKey: AGENT_TASKS_KEY });
         if (callSessionIdRef.current !== sessionId) return;
         const navigation =
@@ -640,8 +885,10 @@ export function AgentModePage() {
         speakResponse(answer, navigation ? "awaiting_clarification" : "idle", !navigation);
       } catch {
         if (callSessionIdRef.current !== sessionId) return;
+        logVoiceDiagnostic("task.execution_failed", { code: "search_refinement_failed" });
         setVoiceError("I couldn’t refine that search. Please try again.");
         moveState("error");
+        resumeListeningAfterResponse(sessionId);
       } finally {
         if (callSessionIdRef.current === sessionId) {
           activeOperationRef.current = false;
@@ -764,8 +1011,12 @@ export function AgentModePage() {
         const task = await apiRequest<AgentTask>("/api/v1/agent/tasks", {
           method: "POST",
           headers: { "Idempotency-Key": key },
-          body: JSON.stringify({ instruction: actionInstruction }),
+          body: JSON.stringify({
+            instruction: actionInstruction,
+            sessionId: agentSessionIdRef.current ?? undefined,
+          }),
         });
+        logVoiceDiagnostic("task.execution_completed", { code: task.status });
         requestKeysRef.current.delete(actionInstruction);
         await queryClient.invalidateQueries({ queryKey: AGENT_TASKS_KEY });
         if (callSessionIdRef.current !== sessionId) return;
@@ -836,13 +1087,27 @@ export function AgentModePage() {
       setVoiceError("I couldn’t complete that request. Please try again.");
       setProgress("");
       moveState("error");
+      resumeListeningAfterResponse(sessionId);
     } finally {
       if (callSessionIdRef.current === sessionId) {
         activeOperationRef.current = false;
         activeOperationTypeRef.current = null;
         setBusy(false);
+        resumePendingListening(sessionId);
       }
     }
+  }
+
+  function submitTextInstruction(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const instruction = textInstruction.trim();
+    if (!instruction || !callActive) return;
+    setTextInstruction("");
+    setBusy(false);
+    callActiveRef.current = true;
+    activeOperationRef.current = false;
+    stopRecognition();
+    void handleUtterance(instruction);
   }
 
   function handleSilence(sessionId: number) {
@@ -868,10 +1133,43 @@ export function AgentModePage() {
     }, 700 * silenceAttemptsRef.current);
   }
 
+  function scheduleRecognitionRestart(sessionId: number) {
+    if (
+      !callActiveRef.current ||
+      callSessionIdRef.current !== sessionId ||
+      document.visibilityState !== "visible" ||
+      (!continuousConversationRef.current && !handsFreeRef.current)
+    ) {
+      return;
+    }
+    recognitionRetriesRef.current += 1;
+    if (!shouldRetrySpeechRecognition(recognitionRetriesRef.current)) {
+      pendingListeningResumeRef.current = null;
+      setVoiceError(
+        "Speech recognition kept disconnecting. Tap Resume listening to retry the conversation.",
+      );
+      moveState("error");
+      return;
+    }
+    if (recognitionRestartRef.current !== null) {
+      window.clearTimeout(recognitionRestartRef.current);
+    }
+    const delay = getSpeechRecognitionRetryDelay(recognitionRetriesRef.current);
+    logVoiceDiagnostic("recognition.restart_scheduled", {
+      attempt: recognitionRetriesRef.current,
+      durationMs: delay,
+    });
+    recognitionRestartRef.current = window.setTimeout(() => {
+      recognitionRestartRef.current = null;
+      if (callSessionIdRef.current === sessionId) startListening();
+    }, delay);
+  }
+
   function startListening() {
     if (
       !callActiveRef.current ||
       microphoneMutedRef.current ||
+      document.visibilityState !== "visible" ||
       recognitionRef.current ||
       activeOperationRef.current
     ) {
@@ -886,16 +1184,16 @@ export function AgentModePage() {
     }
     if (!capabilitiesQuery.data?.enabled) return;
     const sessionId = callSessionIdRef.current;
-    const handsFreeSession = handsFreeRef.current;
-    speechSequenceRef.current += 1;
-    cancelSpeech(window.speechSynthesis);
-    if (voiceState === "speaking") moveState("idle");
+    const wakeWordSession = handsFreeRef.current;
+    const continuousSession = continuousConversationRef.current;
+    const autoRestartSession = wakeWordSession || continuousSession;
     moveState("requesting_permission");
+    logVoiceDiagnostic("recognition.starting");
     const recognition = new Recognition();
-    recognition.continuous = handsFreeSession;
+    recognition.continuous = autoRestartSession;
     recognition.interimResults = true;
     recognition.lang = navigator.language;
-    const transcriptSession = handsFreeSession
+    const transcriptSession = wakeWordSession
       ? null
       : new VoiceTranscriptSession("", (text) => void handleUtterance(text));
     let recognitionFailed = false;
@@ -905,35 +1203,46 @@ export function AgentModePage() {
     transcriptSessionRef.current = transcriptSession;
     recognition.onstart = () => {
       if (callSessionIdRef.current !== sessionId) return;
+      logVoiceDiagnostic("recognition.listening");
       setRecognitionActive(true);
       setVoiceError("");
       setVoiceNotice((current) =>
         current === "Speech recognition paused; JARVIS is reconnecting." ? "" : current,
       );
-      moveState(
-        handsFreeRef.current && !wakeCommandPendingRef.current ? "wake_listening" : "listening",
-      );
+      moveState(wakeWordSession ? "wake_listening" : "listening");
     };
     recognition.onresult = (event) => {
       const segments: Array<{ transcript: string; isFinal: boolean }> = [];
-      const firstResult = handsFreeSession ? event.resultIndex : 0;
+      const firstResult = wakeWordSession ? event.resultIndex : 0;
       for (let index = firstResult; index < event.results.length; index += 1) {
         segments.push({
           transcript: event.results[index][0].transcript,
           isFinal: event.results[index].isFinal,
         });
       }
-      if (handsFreeSession) {
+      logVoiceDiagnostic("recognition.result", {
+        resultCount: segments.length,
+        textLength: segments.reduce((length, segment) => length + segment.transcript.length, 0),
+      });
+      if (wakeWordSession) {
         const finalized = getFinalTranscripts(segments).filter((transcript) =>
           wakeDeduplicatorRef.current.shouldProcess(transcript),
         );
         if (finalized.length === 0) return;
         recognitionRetriesRef.current = 0;
-        const resolution = resolveWakeCommand(finalized, wakeCommandPendingRef.current);
+        const resolution = resolveWakeCommand(
+          finalized,
+          wakeCommandPendingRef.current,
+          voiceModePreferencesRef.current.wakePhrase,
+        );
         if (resolution.type === "ignore") return;
 
         recognitionHandled = true;
         stopRecognition();
+        handsFreeRef.current = false;
+        setHandsFree(false);
+        continuousConversationRef.current = true;
+        setContinuousConversation(true);
         setWakeActivated(true);
         if (wakeActivationTimeoutRef.current !== null) {
           window.clearTimeout(wakeActivationTimeoutRef.current);
@@ -945,12 +1254,14 @@ export function AgentModePage() {
 
         if (resolution.type === "command") {
           updateWakeCommandPending(false);
+          logVoiceDiagnostic("conversation.activated");
           moveState("activated");
           void handleUtterance(resolution.text);
         } else {
           updateWakeCommandPending(true);
+          logVoiceDiagnostic("conversation.activated");
           moveState("activated");
-          speakResponse("I’m listening, boss.", "wake_listening");
+          speakResponse("I’m listening, boss.");
         }
         return;
       }
@@ -958,15 +1269,31 @@ export function AgentModePage() {
       if (!transcriptSession) return;
       const transcript = transcriptSession.update(segments);
       setTranscriptPreview(transcript);
-      if (segments.some((segment) => segment.isFinal && segment.transcript.trim())) setProgress("");
+      const finalSegments = getFinalTranscripts(segments);
+      if (finalSegments.length > 0) setProgress("");
+      if (continuousSession && transcriptSession.hasFinalTranscript()) {
+        recognitionHandled = true;
+        const finalTranscript = finalSegments.join(" ");
+        if (finalTranscript && !wakeDeduplicatorRef.current.shouldProcess(finalTranscript)) {
+          transcriptSession.cancel();
+          stopRecognition();
+          resumeListeningAfterResponse(sessionId);
+          return;
+        }
+        recognitionRetriesRef.current = 0;
+        if (wakeCommandPendingRef.current) updateWakeCommandPending(false);
+        transcriptSession.finish();
+        stopRecognition();
+      }
     };
     recognition.onerror = (event) => {
+      logVoiceDiagnostic("recognition.error", { code: event.error });
       transcriptSession?.fail();
       recognitionRef.current = null;
       setRecognitionActive(false);
       const permissionFailure =
         event.error === "not-allowed" || event.error === "service-not-allowed";
-      if (handsFreeSession && !permissionFailure) {
+      if (autoRestartSession && !permissionFailure) {
         recognitionFailed = false;
         setVoiceNotice("Speech recognition paused; JARVIS is reconnecting.");
         return;
@@ -975,45 +1302,36 @@ export function AgentModePage() {
       if (permissionFailure) {
         handsFreeRef.current = false;
         setHandsFree(false);
+        continuousConversationRef.current = false;
+        setContinuousConversation(false);
+        pendingListeningResumeRef.current = null;
         updateWakeCommandPending(false);
       }
       if (event.error === "no-speech") {
+        recognitionHandled = true;
         handleSilence(sessionId);
         return;
       }
-      setVoiceError(
-        permissionFailure
-          ? "Browser speech recognition access was denied. Check browser speech settings, then try again."
-          : event.error === "no-speech"
-            ? "I didn’t hear anything. Tap the microphone and try again."
-            : `Speech recognition failed (${event.error}). Check your microphone and try again.`,
-      );
+      setVoiceError(getSpeechRecognitionErrorMessage(event.error));
       setProgress("");
+      if (!activeOperationRef.current) {
+        activeOperationTypeRef.current = null;
+        setBusy(false);
+        setConversationBusy(false);
+      }
       moveState("error");
     };
     recognition.onend = () => {
+      logVoiceDiagnostic("recognition.ended");
       if (recognitionRef.current === recognition) recognitionRef.current = null;
       setRecognitionActive(false);
       if (recognitionFailed) return;
-      if (handsFreeSession && handsFreeRef.current && callActiveRef.current) {
-        recognitionRetriesRef.current += 1;
-        if (recognitionRetriesRef.current > 5) {
-          handsFreeRef.current = false;
-          setHandsFree(false);
-          setVoiceError(
-            "Speech recognition kept disconnecting. Hands-free listening stopped; tap to retry.",
-          );
-          moveState("error");
-          return;
-        }
-        if (recognitionRestartRef.current !== null) {
-          window.clearTimeout(recognitionRestartRef.current);
-        }
-        const retryDelay = Math.min(450 * 2 ** (recognitionRetriesRef.current - 1), 8_000);
-        recognitionRestartRef.current = window.setTimeout(() => {
-          recognitionRestartRef.current = null;
-          startListening();
-        }, retryDelay);
+      if (
+        ((wakeWordSession && handsFreeRef.current) ||
+          (continuousSession && continuousConversationRef.current)) &&
+        callActiveRef.current
+      ) {
+        scheduleRecognitionRestart(sessionId);
         return;
       }
       if (!transcriptSession) return;
@@ -1026,6 +1344,7 @@ export function AgentModePage() {
     try {
       recognition.start();
     } catch {
+      logVoiceDiagnostic("recognition.error", { code: "start_failed" });
       transcriptSession?.cancel();
       recognitionRef.current = null;
       setRecognitionActive(false);
@@ -1033,10 +1352,13 @@ export function AgentModePage() {
         "The microphone could not be started. Check browser permissions and try again.",
       );
       moveState("error");
+      if (autoRestartSession) scheduleRecognitionRestart(sessionId);
     }
   }
 
-  async function startCall(enableHandsFree = false) {
+  startListeningRef.current = startListening;
+
+  async function startCall(mode: "continuous" | "wake-word" | "push-to-talk" = "continuous") {
     if (callActiveRef.current) {
       endCall();
       return;
@@ -1056,13 +1378,32 @@ export function AgentModePage() {
       moveState("error");
       return;
     }
+    unlockSpeechSynthesis(
+      "speechSynthesis" in window ? window.speechSynthesis : undefined,
+      (text) => new SpeechSynthesisUtterance(text),
+      navigator.language,
+    );
 
+    voiceModePreferencesRef.current = readAgentVoicePreferences();
+    if (mode === "wake-word" && !voiceModePreferencesRef.current.wakeWordEnabled) {
+      setVoiceNotice("Enable wake-word standby in Settings before starting it.");
+      return;
+    }
+    if (mode === "continuous" && !voiceModePreferencesRef.current.continuousConversationEnabled) {
+      mode = "push-to-talk";
+    }
     const sessionId = callSessionIdRef.current + 1;
     callSessionIdRef.current = sessionId;
+    recognitionRetriesRef.current = 0;
     callActiveRef.current = true;
-    handsFreeRef.current = enableHandsFree;
+    const startInWakeWordStandby = mode === "wake-word";
+    handsFreeRef.current = startInWakeWordStandby;
+    continuousConversationRef.current = mode === "continuous";
+    pendingListeningResumeRef.current = null;
+    updateWakeCommandPending(false);
     setCallActive(true);
-    setHandsFree(enableHandsFree);
+    setHandsFree(startInWakeWordStandby);
+    setContinuousConversation(mode === "continuous");
     setVoiceError("");
     setVoiceNotice("");
     setLatestUtterance("");
@@ -1070,12 +1411,29 @@ export function AgentModePage() {
     moveState("requesting_permission");
 
     try {
+      const agentSession = await apiRequest<AgentSession>("/api/v1/agent/sessions", {
+        method: "POST",
+      });
+      if (!callActiveRef.current || callSessionIdRef.current !== sessionId) {
+        void apiRequest(`/api/v1/agent/sessions/${agentSession.id}/end`, {
+          method: "POST",
+        }).catch(() => {
+          logVoiceDiagnostic("agent.session_failed", { code: "cancelled_session_cleanup_failed" });
+        });
+        return;
+      }
+      agentSessionIdRef.current = agentSession.id;
+      logVoiceDiagnostic("agent.session_created");
+      logVoiceDiagnostic("microphone.requested");
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!callActiveRef.current || callSessionIdRef.current !== sessionId) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
       microphoneStreamRef.current = stream;
+      logVoiceDiagnostic("microphone.granted", {
+        trackCount: stream.getAudioTracks().length,
+      });
       setMicrophonePermission("granted");
       stream.getAudioTracks().forEach((track) => {
         track.enabled = !microphoneMutedRef.current;
@@ -1091,19 +1449,6 @@ export function AgentModePage() {
           stream,
           (level) => {
             microphoneLevelRef.current = level;
-            coreRef.current?.style.setProperty("--voice-scale", (0.25 + level * 1.4).toFixed(3));
-            coreRef.current?.style.setProperty("--voice-opacity", (0.22 + level * 0.68).toFixed(3));
-            coreRef.current?.style.setProperty("--core-scale", (1 + level * 0.08).toFixed(3));
-            coreRef.current?.style.setProperty("--voice-glow", `${5 + level * 20}px`);
-            coreRef.current?.style.setProperty(
-              "--skull-wave-opacity",
-              (0.2 + level * 0.62).toFixed(3),
-            );
-            coreRef.current?.style.setProperty("--skull-wave-width", `${1 + level * 1.3}px`);
-            coreRef.current?.style.setProperty(
-              "--skull-particle-opacity",
-              (0.45 + level * 0.6).toFixed(3),
-            );
           },
           undefined,
           () => {
@@ -1121,65 +1466,100 @@ export function AgentModePage() {
           );
         }
       }
-      if (callActiveRef.current && callSessionIdRef.current === sessionId) startListening();
+      if (callActiveRef.current && callSessionIdRef.current === sessionId) {
+        logVoiceDiagnostic(
+          startInWakeWordStandby ? "conversation.standby" : "conversation.activated",
+        );
+        startListening();
+      }
     } catch (cause) {
       if (callSessionIdRef.current !== sessionId) return;
+      const errorName = cause instanceof DOMException ? cause.name : "";
+      const failedSessionId = agentSessionIdRef.current;
+      agentSessionIdRef.current = null;
+      if (cause instanceof ApiError) {
+        logVoiceDiagnostic("agent.session_failed");
+      } else {
+        logVoiceDiagnostic("microphone.failed", { code: errorName || "unknown" });
+      }
       callActiveRef.current = false;
       handsFreeRef.current = false;
+      continuousConversationRef.current = false;
+      pendingListeningResumeRef.current = null;
       setCallActive(false);
       setHandsFree(false);
+      setContinuousConversation(false);
       releaseMicrophone();
-      const errorName = cause instanceof DOMException ? cause.name : "";
+      if (failedSessionId) {
+        void apiRequest(`/api/v1/agent/sessions/${failedSessionId}/end`, {
+          method: "POST",
+        }).catch(() => {
+          logVoiceDiagnostic("agent.session_failed", { code: "failed_session_cleanup_failed" });
+        });
+      }
+      if (cause instanceof ApiError) {
+        setVoiceError("The Agent session could not be started. Please try again.");
+        moveState("error");
+        return;
+      }
       if (errorName === "NotAllowedError" || errorName === "SecurityError") {
         setMicrophonePermission("denied");
       }
-      setVoiceError(
-        errorName === "NotAllowedError" || errorName === "SecurityError"
-          ? "Microphone access was denied. Allow microphone access in your browser’s site settings, then try again."
-          : errorName === "NotFoundError"
-            ? "No microphone was found. Connect a microphone and try again."
-            : "The microphone could not be started. Check browser permissions and try again.",
-      );
+      setVoiceError(getMicrophoneErrorMessage(errorName));
       moveState("error");
     }
   }
 
   async function toggleHandsFree() {
+    voiceModePreferencesRef.current = readAgentVoicePreferences();
+    if (!voiceModePreferencesRef.current.wakeWordEnabled && !handsFreeRef.current) {
+      setVoiceNotice("Enable wake-word standby in Settings before using it.");
+      return;
+    }
     if (!callActiveRef.current) {
-      await startCall(true);
+      await startCall("wake-word");
       return;
     }
-    if (handsFreeRef.current) {
-      handsFreeRef.current = false;
-      updateWakeCommandPending(false);
-      setHandsFree(false);
-      setWakeActivated(false);
-      if (recognitionRestartRef.current !== null) {
-        window.clearTimeout(recognitionRestartRef.current);
-        recognitionRestartRef.current = null;
-      }
-      stopRecognition();
-      moveState("idle");
-      setVoiceNotice("Wake-word listening is off. Tap the microphone when you want to speak.");
+    const wakeWordStandby = !handsFreeRef.current;
+    if (!wakeWordStandby && !voiceModePreferencesRef.current.continuousConversationEnabled) {
+      setVoiceNotice("Enable continuous conversation in Settings to switch out of standby.");
       return;
     }
-    handsFreeRef.current = true;
+    recognitionRetriesRef.current = 0;
+    handsFreeRef.current = wakeWordStandby;
+    continuousConversationRef.current = !wakeWordStandby;
+    setHandsFree(wakeWordStandby);
+    setContinuousConversation(!wakeWordStandby);
     updateWakeCommandPending(false);
+    setWakeActivated(false);
     wakeDeduplicatorRef.current.clear();
-    setHandsFree(true);
-    setVoiceNotice("");
+    setVoiceNotice(
+      wakeWordStandby
+        ? `Waiting for "${voiceModePreferencesRef.current.wakePhrase}".`
+        : "Continuous conversation is on.",
+    );
+    logVoiceDiagnostic(wakeWordStandby ? "conversation.standby" : "conversation.activated");
+    if (recognitionRestartRef.current !== null) {
+      window.clearTimeout(recognitionRestartRef.current);
+      recognitionRestartRef.current = null;
+    }
     stopRecognition();
-    startListening();
+    if (!microphoneMutedRef.current) startListening();
   }
 
   function endCall() {
     if (!callActiveRef.current) return;
     callActiveRef.current = false;
+    const agentSessionId = agentSessionIdRef.current;
+    agentSessionIdRef.current = null;
     handsFreeRef.current = false;
+    continuousConversationRef.current = false;
+    pendingListeningResumeRef.current = null;
     updateWakeCommandPending(false);
     callSessionIdRef.current += 1;
     setCallActive(false);
     setHandsFree(false);
+    setContinuousConversation(false);
     setWakeActivated(false);
     setSuccessPulse(false);
     if (successPulseTimeoutRef.current !== null) {
@@ -1197,7 +1577,16 @@ export function AgentModePage() {
     conversationAbortRef.current?.abort();
     conversationAbortRef.current = null;
     speechSequenceRef.current += 1;
+    logVoiceDiagnostic("speech.cancelled");
     cancelSpeech(window.speechSynthesis);
+    if (speechStartWatchdogRef.current !== null) {
+      window.clearTimeout(speechStartWatchdogRef.current);
+      speechStartWatchdogRef.current = null;
+    }
+    if (speechCompletionWatchdogRef.current !== null) {
+      window.clearTimeout(speechCompletionWatchdogRef.current);
+      speechCompletionWatchdogRef.current = null;
+    }
     activeOperationRef.current = false;
     activeOperationTypeRef.current = null;
     setBusy(false);
@@ -1208,6 +1597,14 @@ export function AgentModePage() {
     taskCreationPrefixRef.current = "";
     pendingSongSearchRef.current = false;
     moveState("idle");
+    logVoiceDiagnostic("conversation.stopped");
+    if (agentSessionId) {
+      void apiRequest(`/api/v1/agent/sessions/${agentSessionId}/end`, {
+        method: "POST",
+      }).catch(() => {
+        setVoiceNotice("The Agent session could not be ended cleanly.");
+      });
+    }
   }
 
   function toggleMicrophoneMute() {
@@ -1226,9 +1623,29 @@ export function AgentModePage() {
     }
   }
 
+  function resumeVoiceListening() {
+    setVoiceError("");
+    recognitionRetriesRef.current = 0;
+    if (callActiveRef.current && !handsFreeRef.current && !continuousConversationRef.current) {
+      const continuousEnabled = voiceModePreferencesRef.current.continuousConversationEnabled;
+      continuousConversationRef.current = continuousEnabled;
+      setContinuousConversation(continuousEnabled);
+    }
+    startListening();
+  }
+
   function stopSpeaking() {
+    logVoiceDiagnostic("speech.cancelled");
     speechSequenceRef.current += 1;
     cancelSpeech(window.speechSynthesis);
+    if (speechStartWatchdogRef.current !== null) {
+      window.clearTimeout(speechStartWatchdogRef.current);
+      speechStartWatchdogRef.current = null;
+    }
+    if (speechCompletionWatchdogRef.current !== null) {
+      window.clearTimeout(speechCompletionWatchdogRef.current);
+      speechCompletionWatchdogRef.current = null;
+    }
     if (voiceState === "speaking") moveState("interrupted");
     if (callActiveRef.current) {
       resumeListeningAfterResponse(callSessionIdRef.current, true);
@@ -1358,6 +1775,50 @@ export function AgentModePage() {
 
   const capabilities = capabilitiesQuery.data;
   const tasks = agentTasksQuery.data ?? [];
+  const listeningNow =
+    callActive &&
+    !microphoneMuted &&
+    (voiceState === "listening" ||
+      voiceState === "wake_listening" ||
+      voiceState === "activated" ||
+      awaitingWakeCommand ||
+      wakeActivated);
+  const visualizerStatus =
+    capabilitiesQuery.isError || capabilities?.enabled === false || voiceState === "error"
+      ? "Error"
+      : capabilitiesQuery.isLoading
+        ? "Thinking"
+        : voiceState === "speaking"
+          ? "Speaking"
+          : voiceState === "executing"
+            ? "Executing"
+            : voiceState === "processing" || voiceState === "awaiting_clarification"
+              ? "Thinking"
+              : listeningNow
+                ? "Listening"
+                : "Idle";
+  const visualizerMessage =
+    visualizerStatus === "Error"
+      ? "JARVIS needs attention."
+      : voiceState === "requesting_permission"
+        ? "Waiting for microphone permission."
+        : microphoneMuted && callActive && visualizerStatus === "Idle"
+          ? "Your microphone is muted."
+          : visualizerStatus === "Listening"
+            ? "I'm listening..."
+            : visualizerStatus === "Thinking"
+              ? "Let me think..."
+              : visualizerStatus === "Executing"
+                ? "Working on your request..."
+                : visualizerStatus === "Speaking"
+                  ? "Here's what I found."
+                  : "Ready when you are.";
+  const microphoneReactive = listeningNow;
+  const visualizerSource = microphoneReactive
+    ? "Live microphone input"
+    : voiceState === "speaking"
+      ? "Status animation · speech output audio is not exposed"
+      : "Status-based animation";
 
   return (
     <main className={`agent-world agent-world-${voiceState}`} data-state={voiceState}>
@@ -1374,13 +1835,17 @@ export function AgentModePage() {
           <button
             type="button"
             className={`agent-world-icon-button ${handsFree ? "agent-world-hands-free-active" : ""}`}
-            aria-label={handsFree ? "Turn hands-free mode off" : "Turn hands-free mode on"}
+            aria-label={
+              handsFree
+                ? "Switch to continuous conversation"
+                : `Switch to ${voiceModePreferencesRef.current.wakePhrase} wake-word standby`
+            }
             aria-pressed={handsFree}
             onClick={() => void toggleHandsFree()}
             disabled={!capabilities?.enabled || !Recognition}
           >
             <Activity size={17} />
-            <span>Hands-free {handsFree ? "On" : "Off"}</span>
+            <span>Wake word {handsFree ? "On" : "Off"}</span>
           </button>
           <button
             type="button"
@@ -1443,45 +1908,31 @@ export function AgentModePage() {
       </header>
 
       <section className="agent-world-stage" aria-label="JARVIS voice assistant">
-        <div className="agent-world-identity">
-          <span className="agent-world-wordmark">JARVIS</span>
-          <span className="agent-world-subtitle">PERSONAL AI SYSTEM</span>
-          <span
-            className={`agent-world-status agent-world-status-${capabilitiesQuery.isError || (capabilities && !capabilities.enabled) ? "error" : capabilitiesQuery.isLoading ? "processing" : voiceState}`}
-            role="status"
-            aria-live="polite"
-          >
-            <i aria-hidden="true" />
-            {capabilitiesQuery.isLoading
-              ? "Connecting to Agent service"
-              : capabilitiesQuery.isError
-                ? "Agent service unavailable"
-                : capabilities?.enabled
-                  ? !callActive
-                    ? "SYSTEM STANDBY · TAP TO CONNECT"
-                    : microphoneMuted
-                      ? "Microphone muted"
-                      : wakeActivated
-                        ? "JARVIS ACTIVATED"
-                        : handsFree && awaitingWakeCommand
-                          ? "LISTENING FOR COMMAND"
-                          : handsFree && voiceState === "wake_listening"
-                            ? "WAKE WORD ACTIVE"
-                            : stateLabels[voiceState]
-                  : "Agent Mode unavailable"}
-          </span>
-        </div>
-
         <div
-          ref={coreRef}
-          className={`agent-core agent-core-${voiceState}${successPulse ? " agent-core-success" : ""}`}
-          aria-hidden="true"
+          className={`agent-visualizer agent-visualizer-${voiceState}${successPulse ? " agent-visualizer-success" : ""}`}
+          data-audio-source={microphoneReactive ? "microphone" : "status"}
         >
-          <div className="agent-core-halo" />
-          <div className="agent-core-ring agent-core-ring-outer" />
-          <div className="agent-core-ring agent-core-ring-middle" />
-          <div className="agent-core-ring agent-core-ring-inner" />
-          <ArmoredSuit state={voiceState} />
+          <div className="agent-energy-field-stage">
+            <AgentEnergyField
+              state={voiceState}
+              audioReactive={microphoneReactive}
+              microphoneLevelRef={microphoneLevelRef}
+              reduceMotion={preferencesQuery.data?.reduceMotion ?? false}
+            />
+          </div>
+          <div className="agent-visualizer-caption">
+            <span className="agent-world-wordmark">JARVIS</span>
+            <span className="agent-world-subtitle">PERSONAL AI SYSTEM</span>
+            <span
+              className={`agent-visualizer-status agent-visualizer-status-${visualizerStatus.toLowerCase()}`}
+              role="status"
+              aria-live="polite"
+            >
+              {visualizerStatus}
+            </span>
+            <p>{visualizerMessage}</p>
+            <span className="agent-visualizer-source">{visualizerSource}</span>
+          </div>
         </div>
 
         <div className="agent-world-conversation" aria-live="polite" aria-atomic="true">
@@ -1498,6 +1949,26 @@ export function AgentModePage() {
             </div>
           )}
           {progress && <p className="agent-world-progress">{progress}</p>}
+          {callActive && (
+            <form className="agent-world-text-command" onSubmit={submitTextInstruction}>
+              <label htmlFor="agent-text-command">Type a command instead</label>
+              <div>
+                <input
+                  id="agent-text-command"
+                  value={textInstruction}
+                  onChange={(event) => setTextInstruction(event.target.value)}
+                  placeholder="Ask JARVIS..."
+                  disabled={busy}
+                  maxLength={4_000}
+                  autoComplete="off"
+                />
+                <button type="submit" disabled={busy || !textInstruction.trim()}>
+                  <Send size={15} />
+                  <span>Send</span>
+                </button>
+              </div>
+            </form>
+          )}
         </div>
         {transcriptTurns.length > 0 && (
           <details
@@ -1645,39 +2116,33 @@ export function AgentModePage() {
         <div className="agent-world-controls-row">
           <button
             type="button"
-            className={`agent-world-microphone ${voiceState === "listening" || voiceState === "requesting_permission" ? "agent-world-microphone-active" : ""}`}
+            className={`agent-world-microphone ${recognitionActive || voiceState === "listening" || voiceState === "requesting_permission" ? "agent-world-microphone-active" : ""}`}
             onClick={() => {
               if (!callActive) {
-                void startCall(false);
-              } else if (microphoneMuted) {
-                toggleMicrophoneMute();
-              } else if (!handsFree && !recognitionRef.current) {
-                startListening();
+                void startCall("continuous");
               } else {
-                toggleMicrophoneMute();
+                endCall();
               }
             }}
             disabled={!callActive && (!capabilities?.enabled || !Recognition)}
             aria-label={
               callActive
-                ? microphoneMuted
-                  ? "Unmute microphone"
-                  : handsFree
-                    ? "Mute microphone"
-                    : recognitionActive
-                      ? "Mute microphone"
-                      : "Start listening"
-                : "Start voice call"
+                ? "Stop voice conversation"
+                : voiceModePreferencesRef.current.continuousConversationEnabled
+                  ? "Start continuous voice conversation"
+                  : "Start push-to-talk voice conversation"
             }
-            aria-pressed={callActive && !microphoneMuted}
+            aria-pressed={callActive}
           >
-            {microphoneMuted ? <MicOff size={25} /> : <Mic size={25} />}
+            {callActive ? <PhoneOff size={25} /> : <Mic size={25} />}
           </button>
           <span className="agent-world-mic-label">
             {!callActive
-              ? "Start voice call"
+              ? voiceModePreferencesRef.current.continuousConversationEnabled
+                ? "Start continuous conversation"
+                : "Start push-to-talk conversation"
               : microphoneMuted
-                ? "Microphone muted · tap to unmute"
+                ? "Microphone muted"
                 : voiceState === "listening"
                   ? "Listening"
                   : voiceState === "requesting_permission"
@@ -1686,7 +2151,11 @@ export function AgentModePage() {
                       ? "JARVIS is speaking"
                       : voiceState === "processing" || voiceState === "executing"
                         ? "Working on your request"
-                        : "Ready for your next turn"}
+                        : handsFree
+                          ? `Waiting for "${voiceModePreferencesRef.current.wakePhrase}"`
+                          : continuousConversation
+                            ? "Continuous conversation is active"
+                            : "Push-to-talk conversation is active"}
           </span>
           {voiceState === "speaking" && (
             <button type="button" className="agent-world-stop" onClick={stopSpeaking}>
@@ -1694,14 +2163,7 @@ export function AgentModePage() {
             </button>
           )}
           {callActive && !microphoneMuted && voiceError && !busy && (
-            <button
-              type="button"
-              className="agent-world-stop"
-              onClick={() => {
-                setVoiceError("");
-                startListening();
-              }}
-            >
+            <button type="button" className="agent-world-stop" onClick={resumeVoiceListening}>
               <RotateCw size={13} /> Resume listening
             </button>
           )}

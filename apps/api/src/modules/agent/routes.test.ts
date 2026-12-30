@@ -20,6 +20,9 @@ const mocks = vi.hoisted(() => {
     agentTaskFindFirst: vi.fn(),
     agentTaskFindMany: vi.fn(),
     agentTaskDeleteMany: vi.fn(),
+    agentSessionFindFirst: vi.fn(),
+    agentSessionCreate: vi.fn(),
+    agentSessionUpdate: vi.fn(),
     interpretAgentInstruction: vi.fn(),
     transactionRun: vi.fn(async (callback: (tx: typeof transaction) => unknown) =>
       callback(transaction),
@@ -34,6 +37,11 @@ vi.mock("../../database/client.js", () => ({
       findFirst: mocks.agentTaskFindFirst,
       findMany: mocks.agentTaskFindMany,
       deleteMany: mocks.agentTaskDeleteMany,
+    },
+    agentSession: {
+      findFirst: mocks.agentSessionFindFirst,
+      create: mocks.agentSessionCreate,
+      update: mocks.agentSessionUpdate,
     },
     $transaction: mocks.transactionRun,
   },
@@ -86,6 +94,17 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
 
 const taskId = "d5436d73-fc15-47bf-844e-674de55e6201";
 const idempotencyKey = "13ab38c4-2809-43ef-b29f-a339672621c0";
+const sessionId = "5d069fca-bbff-4abd-8f69-e7d40b6b07bc";
+const activeSession = {
+  id: sessionId,
+  userId: "authenticated-user",
+  status: "active",
+  context: {},
+  currentTaskId: null,
+  createdAt: new Date("2026-12-19T00:00:00.000Z"),
+  updatedAt: new Date("2026-12-19T00:00:00.000Z"),
+  endedAt: null,
+};
 const completedAgentTask = {
   id: taskId,
   userId: "authenticated-user",
@@ -112,6 +131,10 @@ describe("Agent Mode routes", () => {
     mocks.agentTaskFindFirst.mockReset();
     mocks.agentTaskFindMany.mockReset();
     mocks.agentTaskDeleteMany.mockReset();
+    mocks.agentSessionFindFirst.mockReset();
+    mocks.agentSessionFindFirst.mockResolvedValue(null);
+    mocks.agentSessionCreate.mockReset();
+    mocks.agentSessionUpdate.mockReset();
     mocks.interpretAgentInstruction.mockReset();
     mocks.interpretAgentInstruction.mockResolvedValue(null);
     mocks.transactionRun.mockReset();
@@ -127,6 +150,18 @@ describe("Agent Mode routes", () => {
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
+  });
+
+  it("registers session routes before capabilities is requested", async () => {
+    mocks.agentSessionFindFirst.mockResolvedValue(null);
+    mocks.agentSessionCreate.mockResolvedValue(activeSession);
+
+    const response = await fetch(`${origin}/agent/sessions`, {
+      method: "POST",
+    });
+
+    expect(response.status).toBe(201);
+    expect((await response.json()).data.id).toBe(sessionId);
   });
 
   it("reports Agent Mode enabled for an authenticated production user without entitlement", async () => {
@@ -155,7 +190,84 @@ describe("Agent Mode routes", () => {
     );
   });
 
+  it("creates or resumes a persistent Agent session for the authenticated user", async () => {
+    mocks.agentSessionFindFirst.mockResolvedValue(null);
+    mocks.agentSessionCreate.mockResolvedValue(activeSession);
+
+    const response = await fetch(`${origin}/agent/sessions`, {
+      method: "POST",
+    });
+
+    expect(response.status).toBe(201);
+    expect((await response.json()).data).toMatchObject({
+      id: sessionId,
+      status: "active",
+      context: {},
+    });
+    expect(mocks.agentSessionCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { userId: "authenticated-user", status: "active", context: {} },
+      }),
+    );
+  });
+
+  it("returns the current active session and retains instruction context", async () => {
+    mocks.agentSessionFindFirst.mockResolvedValue(activeSession);
+    mocks.agentSessionUpdate.mockResolvedValue({
+      ...activeSession,
+      context: {
+        recentInstructions: ["Open YouTube"],
+        lastInstruction: "Open YouTube",
+      },
+    });
+
+    const currentResponse = await fetch(`${origin}/agent/sessions/current`);
+    expect(currentResponse.status).toBe(200);
+    expect((await currentResponse.json()).data.id).toBe(sessionId);
+
+    const instructionResponse = await fetch(`${origin}/agent/sessions/${sessionId}/instructions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction: "Open YouTube" }),
+    });
+    expect(instructionResponse.status).toBe(200);
+    expect((await instructionResponse.json()).data.context).toMatchObject({
+      recentInstructions: ["Open YouTube"],
+      lastInstruction: "Open YouTube",
+    });
+  });
+
+  it("ends only an active session owned by the authenticated user", async () => {
+    mocks.agentSessionFindFirst.mockResolvedValue(activeSession);
+    mocks.agentSessionUpdate.mockResolvedValue({
+      ...activeSession,
+      status: "ended",
+      endedAt: new Date("2026-12-19T00:05:00.000Z"),
+      currentTaskId: null,
+    });
+
+    const response = await fetch(`${origin}/agent/sessions/${sessionId}/end`, {
+      method: "POST",
+    });
+
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.status).toBe("ended");
+    expect(mocks.agentSessionUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: sessionId },
+        data: expect.objectContaining({ status: "ended", currentTaskId: null }),
+      }),
+    );
+  });
+
   it("allows authenticated production users to run Agent Mode without entitlement", async () => {
+    mocks.agentSessionFindFirst
+      .mockResolvedValueOnce(activeSession)
+      .mockResolvedValueOnce(activeSession);
+    mocks.agentSessionUpdate.mockResolvedValue({
+      ...activeSession,
+      currentTaskId: taskId,
+    });
     mocks.agentTaskFindFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(completedAgentTask);
     mocks.agentTaskCreate.mockResolvedValue({ id: taskId });
     mocks.transaction.agentTaskStep.updateMany.mockResolvedValue({ count: 1 });
@@ -173,11 +285,20 @@ describe("Agent Mode routes", () => {
         "Content-Type": "application/json",
         "Idempotency-Key": idempotencyKey,
       },
-      body: JSON.stringify({ instruction: "Create task: Read Prisma docs" }),
+      body: JSON.stringify({
+        instruction: "Create task: Read Prisma docs",
+        sessionId,
+      }),
     });
 
     expect(response.status).toBe(201);
     expect(mocks.agentTaskCreate).toHaveBeenCalled();
+    expect(mocks.agentSessionUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: sessionId },
+        data: { currentTaskId: taskId },
+      }),
+    );
   });
 
   it("does not allow unauthenticated users to execute Agent Mode actions", async () => {

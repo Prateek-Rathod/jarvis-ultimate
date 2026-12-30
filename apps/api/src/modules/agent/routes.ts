@@ -7,12 +7,22 @@ import { evaluateAgentPolicy, isAgentModeEnabled } from "./policy.js";
 import { interpretAgentInstruction } from "./intent.js";
 import { isSafeNavigationUrl, planAgentInstruction } from "./planning.js";
 import { AgentTaskCancelledDuringExecution, agentTools, executeAgentPlan } from "./tools.js";
+import { agentOrchestrator } from "./AgentOrchestrator.js";
 
 export const agentRouter = Router();
 agentRouter.use(authenticate);
 
 const taskInclude = { steps: { orderBy: { position: "asc" as const } } };
-const taskCommandSchema = z.object({ instruction: z.string().trim().min(1).max(4_000) }).strict();
+const taskCommandSchema = z
+  .object({
+    instruction: z.string().trim().min(1).max(4_000),
+    sessionId: z.string().uuid().optional(),
+  })
+  .strict();
+const sessionContextSchema = z.object({ context: z.record(z.string(), z.unknown()) }).strict();
+const sessionInstructionSchema = z
+  .object({ instruction: z.string().trim().min(1).max(4_000) })
+  .strict();
 const navigationResultSchema = z
   .object({
     type: z.literal("navigation_confirmation"),
@@ -60,6 +70,80 @@ agentRouter.get("/capabilities", (_request, response) => {
       })),
     },
   });
+});
+
+agentRouter.post("/sessions", requireCsrf, async (request, response, next) => {
+  try {
+    const session = await agentOrchestrator.createSession(request.auth!.user.id);
+    response.status(201).json({ success: true, data: session });
+  } catch (error) {
+    next(error);
+  }
+});
+
+agentRouter.get("/sessions/current", async (request, response, next) => {
+  try {
+    const session = await agentOrchestrator.getCurrentSession(request.auth!.user.id);
+    if (!session) {
+      agentError(response, 404, "AGENT_SESSION_NOT_FOUND", "No active Agent session was found.");
+      return;
+    }
+    response.json({ success: true, data: session });
+  } catch (error) {
+    next(error);
+  }
+});
+
+agentRouter.post("/sessions/:id/context", requireCsrf, async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const input = sessionContextSchema.parse(request.body);
+    const session = await agentOrchestrator.updateSessionContext(
+      request.auth!.user.id,
+      id,
+      input.context,
+    );
+    if (!session) {
+      agentError(response, 404, "AGENT_SESSION_NOT_FOUND", "Active Agent session not found.");
+      return;
+    }
+    response.json({ success: true, data: session });
+  } catch (error) {
+    next(error);
+  }
+});
+
+agentRouter.post("/sessions/:id/instructions", requireCsrf, async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const input = sessionInstructionSchema.parse(request.body);
+    const session = await agentOrchestrator.recordInstruction(
+      request.auth!.user.id,
+      id,
+      input.instruction,
+    );
+    if (!session) {
+      agentError(response, 404, "AGENT_SESSION_NOT_FOUND", "Active Agent session not found.");
+      return;
+    }
+    response.json({ success: true, data: session });
+  } catch (error) {
+    next(error);
+  }
+});
+
+agentRouter.post("/sessions/:id/end", requireCsrf, async (request, response, next) => {
+  try {
+    const id = z.string().uuid().parse(request.params.id);
+    const session = await agentOrchestrator.endSession(request.auth!.user.id, id);
+    if (!session) {
+      agentError(response, 404, "AGENT_SESSION_NOT_FOUND", "Active Agent session not found.");
+      return;
+    }
+    response.json({ success: true, data: session });
+  } catch (error) {
+    next(error);
+  }
 });
 
 agentRouter.get("/tasks", async (request, response, next) => {
@@ -127,11 +211,18 @@ agentRouter.post("/tasks", createAgentTaskLimiter, requireCsrf, async (request, 
       return;
     }
 
-    const agentTask = await prisma.agentTask.create({
-      data: {
+    const agentTask = await agentOrchestrator.createTask(
+      {
         userId,
         instruction: parsedCommand.data.instruction,
         idempotencyKey: idempotencyKey.data,
+        ...(parsedCommand.data.sessionId ? { sessionId: parsedCommand.data.sessionId } : {}),
+      },
+      {
+        userId,
+        instruction: parsedCommand.data.instruction,
+        idempotencyKey: idempotencyKey.data,
+        sessionId: parsedCommand.data.sessionId,
         status: "planning",
         steps: {
           create: {
@@ -143,8 +234,11 @@ agentRouter.post("/tasks", createAgentTaskLimiter, requireCsrf, async (request, 
           },
         },
       },
-      select: { id: true },
-    });
+    );
+    if (!agentTask) {
+      agentError(response, 404, "AGENT_SESSION_NOT_FOUND", "Active Agent session not found.");
+      return;
+    }
 
     let plannedInstruction = planAgentInstruction(parsedCommand.data.instruction);
     if (plannedInstruction.kind === "unsupported") {

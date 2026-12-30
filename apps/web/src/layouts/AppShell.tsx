@@ -1,16 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
-  Activity,
-  AudioLines,
   Brain,
+  Bot,
   ChevronDown,
   CheckSquare,
-  Cpu,
+  Home,
   LayoutDashboard,
   LogOut,
+  Mic,
   Menu,
+  Rocket,
   Search,
   Settings,
   Sparkles,
@@ -18,15 +19,18 @@ import {
 } from "lucide-react";
 import { apiRequest } from "../lib/api";
 import { cancelSpeech } from "../lib/speechControls";
+import {
+  getAssistantStatus,
+  subscribeToAssistantStatus,
+  type AssistantStatus,
+} from "../lib/assistantStatus";
 import type { User, UserPreferences } from "../types";
 
 const navigation = [
   { label: "Overview", to: "/", icon: LayoutDashboard },
-  { label: "Voice", to: "/voice", icon: AudioLines },
+  { label: "Voice", to: "/voice", icon: Mic },
   { label: "Tasks", to: "/tasks", icon: CheckSquare },
-  { label: "Agent Mode", to: "/agent", icon: Cpu },
   { label: "Memory", to: "/memory", icon: Brain },
-  { label: "Settings", to: "/settings", icon: Settings },
 ];
 const pageNames: Record<string, string> = {
   "/": "Overview",
@@ -44,6 +48,7 @@ const commands = [
     keywords: "chat conversation ask microphone speak voice",
   },
   { label: "View tasks", path: "/tasks", keywords: "todo productivity" },
+  { label: "Open memory", path: "/memory", keywords: "saved details personalization" },
   { label: "Open Agent Mode", path: "/agent", keywords: "premium automation actions execute" },
   { label: "Open settings", path: "/settings", keywords: "preferences voice theme speech" },
   { label: "Create a task", path: "/tasks", keywords: "new add task" },
@@ -55,6 +60,11 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
   const [commandOpen, setCommandOpen] = useState(false);
   const [commandQuery, setCommandQuery] = useState("");
   const [signOutError, setSignOutError] = useState("");
+  const assistantStatus = useSyncExternalStore(
+    subscribeToAssistantStatus,
+    getAssistantStatus,
+    getAssistantStatus,
+  );
   const queryClient = useQueryClient();
   const preferencesQuery = useQuery({
     queryKey: ["preferences"],
@@ -70,24 +80,6 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
   }, [commandQuery]);
 
   useEffect(() => {
-    const preferences = preferencesQuery.data;
-    const media = window.matchMedia("(prefers-color-scheme: light)");
-    const updateAppearance = () => {
-      const theme =
-        preferences?.theme === "system" || !preferences?.theme
-          ? media.matches
-            ? "light"
-            : "dark"
-          : preferences.theme;
-      document.documentElement.dataset.theme = theme;
-      document.documentElement.dataset.reduceMotion = String(preferences?.reduceMotion ?? false);
-    };
-    updateAppearance();
-    media.addEventListener("change", updateAppearance);
-    return () => media.removeEventListener("change", updateAppearance);
-  }, [preferencesQuery.data]);
-
-  useEffect(() => {
     if (preferencesQuery.data?.autoSpeak === false) cancelSpeech(window.speechSynthesis);
   }, [preferencesQuery.data?.autoSpeak]);
 
@@ -97,7 +89,10 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
         event.preventDefault();
         setCommandOpen((open) => !open);
       }
-      if (event.key === "Escape") setCommandOpen(false);
+      if (event.key === "Escape") {
+        setCommandOpen(false);
+        setMenuOpen(false);
+      }
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
@@ -131,11 +126,10 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
       <aside className={`sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
         <div className="sidebar-brand">
           <div className="brand-mark">
-            <Sparkles size={18} />
+            <Bot size={34} strokeWidth={1.6} />
           </div>
-          <span>
-            JARVIS<span className="brand-light"> ULTIMATE</span>
-          </span>
+          <span className="brand-name">JARVIS</span>
+          <span className="brand-light">U L T I M A T E</span>
           <button
             className="mobile-close icon-button"
             aria-label="Close navigation"
@@ -144,11 +138,6 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
             ×
           </button>
         </div>
-        <button className="new-chat-button" onClick={() => navigate("/voice")}>
-          <AudioLines size={16} />
-          <span>Talk to JARVIS</span>
-        </button>
-        <div className="nav-label">WORKSPACE</div>
         <nav className="side-nav" aria-label="Main navigation">
           {navigation.map(({ label, to, icon: Icon }) => (
             <NavLink
@@ -160,46 +149,40 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
             >
               <Icon size={17} strokeWidth={1.8} />
               <span>{label}</span>
-              {label === "Voice" && <span className="nav-live" />}
             </NavLink>
           ))}
         </nav>
+        <div className="sidebar-bottom-links">
+          <NavLink
+            to="/settings"
+            onClick={() => setSidebarOpen(false)}
+            className={({ isActive }) =>
+              `nav-item sidebar-settings-link ${isActive ? "nav-item-active" : ""}`
+            }
+          >
+            <Settings size={17} strokeWidth={1.8} />
+            <span>Settings</span>
+          </NavLink>
+          {signOutError && (
+            <p className="sidebar-signout-error" role="alert">
+              {signOutError}
+            </p>
+          )}
+          <button className="sidebar-logout" type="button" onClick={() => void signOut()}>
+            <LogOut size={15} /> Logout
+          </button>
+        </div>
         <div className="sidebar-bottom">
-          <div className="workspace-status">
-            <span className="status-dot" />
-            <span>Workspace active</span>
-            <span className="status-label">LOCAL</span>
+          <div className="sidebar-waveform" aria-hidden="true">
+            {[8, 15, 11, 20, 12, 17, 7, 14, 9, 18, 11, 6].map((height, index) => (
+              <i key={index} style={{ height }} />
+            ))}
           </div>
-          <div className="profile-wrap">
-            {menuOpen && (
-              <div className="profile-menu">
-                <div className="profile-menu-user">
-                  <strong>{user.displayName}</strong>
-                  <span>{user.email}</span>
-                </div>
-                {signOutError && (
-                  <p className="profile-error" role="alert">
-                    {signOutError}
-                  </p>
-                )}
-                <button onClick={() => void signOut()}>
-                  <LogOut size={15} /> Sign out
-                </button>
-              </div>
-            )}
-            <button
-              className="profile-button"
-              onClick={() => setMenuOpen(!menuOpen)}
-              aria-expanded={menuOpen}
-            >
-              <span className="avatar">{user.displayName.slice(0, 1).toUpperCase()}</span>
-              <span className="profile-copy">
-                <strong>{user.displayName}</strong>
-                <small>Personal workspace</small>
-              </span>
-              <ChevronDown size={15} className="profile-chevron" />
-            </button>
-          </div>
+          <span className="sidebar-tagline">
+            YOUR PERSONAL
+            <br />
+            AI ASSISTANT
+          </span>
         </div>
       </aside>
       <main className={`main-area ${location.pathname === "/voice" ? "main-area-chat" : ""}`}>
@@ -212,6 +195,9 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
             <Menu size={19} />
           </button>
           <div className="breadcrumb">
+            <Link to="/" className="breadcrumb-home" aria-label="Overview">
+              <Home size={18} fill="currentColor" />
+            </Link>
             <span>Workspace</span>
             <span className="breadcrumb-separator">/</span>
             <strong>{pageNames[location.pathname] ?? "Workspace"}</strong>
@@ -223,18 +209,50 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
               aria-label="Open command palette"
             >
               <Search size={15} />
-              <span>Search commands</span>
+              <span>Search anything...</span>
               <kbd>Ctrl / ⌘ K</kbd>
             </button>
             <div className="topbar-divider" />
             <span className="connection-label">
-              <Activity size={14} /> Secure session
+              <i className="secure-session-dot" aria-hidden="true" /> Secure Session
             </span>
+            <div className="topbar-profile">
+              {menuOpen && (
+                <div className="profile-menu">
+                  <div className="profile-menu-user">
+                    <strong>{user.displayName}</strong>
+                    <span>{user.email}</span>
+                  </div>
+                  {signOutError && (
+                    <p className="profile-error" role="alert">
+                      {signOutError}
+                    </p>
+                  )}
+                  <button onClick={() => void signOut()}>
+                    <LogOut size={15} /> Sign out
+                  </button>
+                </div>
+              )}
+              <button
+                className="profile-button"
+                onClick={() => setMenuOpen((open) => !open)}
+                aria-expanded={menuOpen}
+                aria-label={`Profile menu for ${user.displayName}`}
+              >
+                <span className="avatar">{user.displayName.slice(0, 1).toUpperCase()}</span>
+                <span className="profile-copy">
+                  <strong>{user.displayName}</strong>
+                  <small>Personal workspace</small>
+                </span>
+                <ChevronDown size={15} className="profile-chevron" />
+              </button>
+            </div>
           </div>
         </header>
         <div className="page-content">
           <Outlet />
         </div>
+        <AssistantStatusBar status={assistantStatus} />
       </main>
       {commandOpen && (
         <div
@@ -292,6 +310,57 @@ export function AppShell({ user, onSignOut }: { user: User; onSignOut: () => voi
           </section>
         </div>
       )}
+    </div>
+  );
+}
+
+const assistantStatusCopy: Record<AssistantStatus, string> = {
+  ready: "JARVIS is ready to assist you.",
+  standby: "JARVIS is waiting for your wake phrase.",
+  requesting_permission: "JARVIS is waiting for microphone permission.",
+  listening: "JARVIS is listening.",
+  processing: "JARVIS is working on your request.",
+  executing: "JARVIS is carrying out an action.",
+  speaking: "JARVIS is speaking.",
+  error: "JARVIS needs attention.",
+};
+
+const assistantStatusHint: Record<AssistantStatus, string> = {
+  ready: "Just speak or click to get started!",
+  standby: "JARVIS is waiting for your wake phrase.",
+  requesting_permission: "Allow microphone access in your browser.",
+  listening: "JARVIS is listening to your microphone.",
+  processing: "JARVIS is working on your request.",
+  executing: "JARVIS is carrying out an action.",
+  speaking: "JARVIS is speaking a response.",
+  error: "Open the assistant to review the error.",
+};
+
+function AssistantStatusBar({ status }: { status: AssistantStatus }) {
+  return (
+    <div
+      className={`assistant-status-bar assistant-status-${status}`}
+      role="status"
+      aria-live="polite"
+    >
+      <span className="assistant-status-icon">
+        <Rocket size={24} fill="currentColor" />
+      </span>
+      <div className="assistant-status-copy">
+        <strong>{assistantStatusCopy[status]}</strong>
+        <span>
+          {status === "ready" ? (
+            <Link to="/voice">{assistantStatusHint[status]}</Link>
+          ) : (
+            assistantStatusHint[status]
+          )}
+        </span>
+      </div>
+      <div className="assistant-status-wave" aria-hidden="true">
+        {[8, 13, 19, 11, 16, 8, 20, 12, 17, 9, 14, 7].map((height, index) => (
+          <i key={index} style={{ height }} />
+        ))}
+      </div>
     </div>
   );
 }

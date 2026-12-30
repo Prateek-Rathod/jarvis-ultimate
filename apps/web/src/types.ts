@@ -21,6 +21,8 @@ export interface Conversation {
   title: string;
   createdAt: string;
   updatedAt: string;
+  pinnedAt?: string | null;
+  archivedAt?: string | null;
 }
 
 export interface Message {
@@ -85,4 +87,15 @@ export interface AgentCapabilities {
     risk: "low" | "medium" | "high";
     requiresConfirmation: boolean;
   }[];
+}
+
+export interface AgentSession {
+  id: string;
+  userId: string;
+  status: "active" | "ended";
+  context: Record<string, unknown>;
+  currentTaskId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  endedAt: string | null;
 }

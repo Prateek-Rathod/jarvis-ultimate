@@ -1,6 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiRequest, ApiError, setCsrfToken } from "./lib/api";
+import {
+  readStoredThemePreference,
+  resolveThemePreference,
+  saveStoredThemePreference,
+} from "./lib/theme";
 import { AuthScreen } from "./features/auth/AuthScreen";
 import { AppShell } from "./layouts/AppShell";
 import { DashboardPage } from "./features/dashboard/DashboardPage";
@@ -9,16 +15,47 @@ import { VoicePage } from "./features/voice/VoicePage";
 import { MemoriesPage } from "./features/memory/MemoriesPage";
 import { SettingsPage } from "./features/settings/SettingsPage";
 import { AgentModePage } from "./features/agent/AgentModePage";
-import type { User } from "./types";
+import { AgentModeErrorBoundary } from "./features/agent/AgentModeErrorBoundary";
+import { SharedConversationPage } from "./features/assistant/SharedConversationPage";
+import type { User, UserPreferences } from "./types";
 
 type SessionResult = { user: User; csrfToken: string };
 
 export default function App() {
+  const queryClient = useQueryClient();
   const [user, setUser] = useState<User | null>(null);
   const [sessionLoading, setSessionLoading] = useState(true);
   const [sessionUnavailable, setSessionUnavailable] = useState(false);
   const [sessionUnavailableMessage, setSessionUnavailableMessage] = useState("");
   const [sessionAttempt, setSessionAttempt] = useState(0);
+  const [storedThemePreference] = useState(() => readStoredThemePreference() ?? "system");
+  const preferencesQuery = useQuery({
+    queryKey: ["preferences"],
+    queryFn: () => apiRequest<UserPreferences>("/api/v1/preferences"),
+    enabled: user !== null,
+  });
+  const themePreference = preferencesQuery.data?.theme ?? storedThemePreference;
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+    const updateAppearance = () => {
+      const theme = resolveThemePreference(themePreference, systemTheme.matches);
+      root.dataset.theme = theme;
+      root.dataset.reduceMotion = String(preferencesQuery.data?.reduceMotion ?? false);
+      root.style.colorScheme = theme;
+      const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+      if (themeColor) themeColor.content = theme === "dark" ? "#0B1020" : "#F5F7FF";
+    };
+
+    updateAppearance();
+    systemTheme.addEventListener("change", updateAppearance);
+    return () => systemTheme.removeEventListener("change", updateAppearance);
+  }, [preferencesQuery.data?.reduceMotion, themePreference]);
+
+  useEffect(() => {
+    saveStoredThemePreference(themePreference);
+  }, [themePreference]);
 
   useEffect(() => {
     let active = true;
@@ -51,7 +88,7 @@ export default function App() {
     };
   }, [sessionAttempt]);
 
-  if (sessionLoading) {
+  if (sessionLoading || (user !== null && preferencesQuery.isLoading)) {
     return (
       <main className="startup-screen">
         <div className="loading-orb" />
@@ -92,12 +129,21 @@ export default function App() {
 
   return (
     <Routes>
-      <Route path="/agent" element={<AgentModePage />} />
+      <Route
+        path="/agent"
+        element={
+          <AgentModeErrorBoundary>
+            <AgentModePage />
+          </AgentModeErrorBoundary>
+        }
+      />
+      <Route path="/shared/:id" element={<SharedConversationPage />} />
       <Route
         element={
           <AppShell
             user={user}
             onSignOut={() => {
+              queryClient.removeQueries({ queryKey: ["preferences"] });
               setCsrfToken(null);
               setUser(null);
             }}

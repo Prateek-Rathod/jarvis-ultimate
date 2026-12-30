@@ -1,6 +1,20 @@
-import { useState, type FormEvent } from "react";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { CalendarDays, Check, Circle, LoaderCircle, Plus, Trash2 } from "lucide-react";
+import { useState, type FormEvent, type ReactNode } from "react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CalendarDays,
+  Check,
+  Circle,
+  Clock3,
+  LoaderCircle,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { apiRequest, ApiError } from "../../lib/api";
 import type { Task } from "../../types";
 
@@ -9,12 +23,30 @@ interface TaskPage {
   pagination: { nextCursor: string | null };
 }
 
+interface TaskSummary {
+  openTasks: number;
+  overdueTasks: number;
+  completedTasks: number;
+}
+
+type TaskFilter = "all" | "open" | "completed" | "overdue";
+type PriorityFilter = "all" | Task["priority"];
+type TaskUpdate = Partial<Pick<Task, "title" | "description" | "priority" | "dueAt" | "status">>;
+const taskPageLoadedAt = Date.now();
+
 export function TasksPage() {
   const queryClient = useQueryClient();
   const [title, setTitle] = useState("");
   const [priority, setPriority] = useState<"low" | "medium" | "high">("medium");
   const [dueDate, setDueDate] = useState("");
   const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<TaskFilter>("all");
+  const [priorityFilter, setPriorityFilter] = useState<PriorityFilter>("all");
+  const summaryQuery = useQuery({
+    queryKey: ["dashboard-summary"],
+    queryFn: () => apiRequest<TaskSummary>("/api/v1/dashboard/summary"),
+  });
   const tasksQuery = useInfiniteQuery({
     queryKey: ["tasks"],
     initialPageParam: null as string | null,
@@ -40,30 +72,60 @@ export function TasksPage() {
       setDueDate("");
       setPriority("medium");
       setError("");
-      await queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["tasks"] }),
+        queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] }),
+      ]);
     },
     onError: (cause) =>
       setError(cause instanceof ApiError ? cause.message : "Task could not be created."),
   });
   const updateTask = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: "open" | "completed" }) =>
+    mutationFn: ({ id, update }: { id: string; update: TaskUpdate }) =>
       apiRequest<Task>(`/api/v1/tasks/${id}`, {
         method: "PATCH",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(update),
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tasks"] }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["tasks"] }),
+        queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] }),
+      ]);
+    },
     onError: (cause) =>
       setError(cause instanceof Error ? cause.message : "Task could not be updated."),
   });
   const deleteTask = useMutation({
     mutationFn: (id: string) => apiRequest(`/api/v1/tasks/${id}`, { method: "DELETE" }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tasks"] }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["tasks"] }),
+        queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] }),
+      ]);
+    },
     onError: (cause) =>
       setError(cause instanceof Error ? cause.message : "Task could not be deleted."),
   });
   const tasks = tasksQuery.data?.pages.flatMap((page) => page.tasks) ?? [];
-  const openTasks = tasks.filter((task) => task.status === "open");
-  const completedTasks = tasks.filter((task) => task.status === "completed");
+  const normalizedSearch = search.trim().toLocaleLowerCase();
+  const matchingTasks = tasks.filter((task) => {
+    const matchesSearch =
+      !normalizedSearch ||
+      `${task.title} ${task.description ?? ""}`.toLocaleLowerCase().includes(normalizedSearch);
+    const overdue =
+      task.status === "open" &&
+      task.dueAt !== null &&
+      new Date(task.dueAt).getTime() < taskPageLoadedAt;
+    const matchesFilter =
+      filter === "all" ||
+      (filter === "open" && task.status === "open") ||
+      (filter === "completed" && task.status === "completed") ||
+      (filter === "overdue" && overdue);
+    const matchesPriority = priorityFilter === "all" || task.priority === priorityFilter;
+    return matchesSearch && matchesFilter && matchesPriority;
+  });
+  const openTasks = matchingTasks.filter((task) => task.status === "open");
+  const completedTasks = matchingTasks.filter((task) => task.status === "completed");
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -78,7 +140,45 @@ export function TasksPage() {
           <h1>Your tasks</h1>
           <p>Keep the important things moving, one step at a time.</p>
         </div>
-        <span className="task-count">{openTasks.length} open</span>
+        <span className="task-count">
+          {summaryQuery.isLoading || summaryQuery.isError || !summaryQuery.data
+            ? "— open"
+            : `${summaryQuery.data.openTasks} open`}
+        </span>
+      </section>
+      <section className="task-stat-grid" aria-label="Task statistics">
+        <TaskStatistic
+          label="Total tasks"
+          value={
+            summaryQuery.data ? summaryQuery.data.openTasks + summaryQuery.data.completedTasks : "—"
+          }
+          icon={<Check size={17} />}
+          detail="In your workspace"
+        />
+        <TaskStatistic
+          label="Pending"
+          value={summaryQuery.data?.openTasks ?? "—"}
+          icon={<Circle size={17} />}
+          detail="Open tasks"
+        />
+        <TaskStatistic
+          label="In progress"
+          value="—"
+          icon={<Sparkles size={17} />}
+          detail="Not tracked by task status"
+        />
+        <TaskStatistic
+          label="Completed"
+          value={summaryQuery.data?.completedTasks ?? "—"}
+          icon={<Check size={17} />}
+          detail="Finished tasks"
+        />
+        <TaskStatistic
+          label="Overdue"
+          value={summaryQuery.data?.overdueTasks ?? "—"}
+          icon={<Clock3 size={17} />}
+          detail="Past their due date"
+        />
       </section>
       <form className="create-task-form" onSubmit={submit}>
         <div className="create-task-title">
@@ -128,6 +228,61 @@ export function TasksPage() {
           {error}
         </div>
       )}
+      <div className="task-list-toolbar">
+        <label className="task-search">
+          <Search size={16} />
+          <input
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Search loaded tasks"
+            aria-label="Search loaded tasks"
+          />
+        </label>
+        <label className="task-filter">
+          <span className="sr-only">Filter tasks</span>
+          <select
+            value={filter}
+            onChange={(event) => {
+              const nextFilter = event.target.value;
+              if (
+                nextFilter === "all" ||
+                nextFilter === "open" ||
+                nextFilter === "completed" ||
+                nextFilter === "overdue"
+              ) {
+                setFilter(nextFilter);
+              }
+            }}
+          >
+            <option value="all">All statuses</option>
+            <option value="open">Pending</option>
+            <option value="completed">Completed</option>
+            <option value="overdue">Overdue</option>
+          </select>
+        </label>
+        <label className="task-filter">
+          <span className="sr-only">Filter by priority</span>
+          <select
+            value={priorityFilter}
+            onChange={(event) => {
+              const nextPriority = event.target.value;
+              if (
+                nextPriority === "all" ||
+                nextPriority === "low" ||
+                nextPriority === "medium" ||
+                nextPriority === "high"
+              ) {
+                setPriorityFilter(nextPriority);
+              }
+            }}
+          >
+            <option value="all">All priorities</option>
+            <option value="high">High priority</option>
+            <option value="medium">Medium priority</option>
+            <option value="low">Low priority</option>
+          </select>
+        </label>
+      </div>
       <section className="panel task-list-panel">
         <div className="panel-heading">
           <div>
@@ -157,8 +312,14 @@ export function TasksPage() {
               <TaskRow
                 key={task.id}
                 task={task}
-                onComplete={() => updateTask.mutate({ id: task.id, status: "completed" })}
+                onComplete={() =>
+                  updateTask.mutate({ id: task.id, update: { status: "completed" } })
+                }
+                onUpdate={(update) =>
+                  updateTask.mutateAsync({ id: task.id, update }).then(() => undefined)
+                }
                 onDelete={() => deleteTask.mutate(task.id)}
+                disabled={updateTask.isPending || deleteTask.isPending}
               />
             ))}
           </ul>
@@ -167,12 +328,20 @@ export function TasksPage() {
             <div className="empty-icon">
               <Check size={19} />
             </div>
-            <strong>Nothing on your list.</strong>
-            <span>Add a task above to make a little progress.</span>
+            <strong>
+              {normalizedSearch || filter !== "all" || priorityFilter !== "all"
+                ? "No matching tasks."
+                : "Nothing on your list."}
+            </strong>
+            <span>
+              {normalizedSearch || filter !== "all" || priorityFilter !== "all"
+                ? "Adjust your search or filter to see more tasks."
+                : "Add a task above to make a little progress."}
+            </span>
           </div>
         )}
       </section>
-      {completedTasks.length > 0 && (
+      {filter !== "open" && completedTasks.length > 0 && (
         <section className="panel task-list-panel completed-panel">
           <div className="panel-heading">
             <div>
@@ -187,30 +356,37 @@ export function TasksPage() {
               <TaskRow
                 key={task.id}
                 task={task}
-                onComplete={() => updateTask.mutate({ id: task.id, status: "open" })}
+                onComplete={() => updateTask.mutate({ id: task.id, update: { status: "open" } })}
+                onUpdate={(update) =>
+                  updateTask.mutateAsync({ id: task.id, update }).then(() => undefined)
+                }
                 onDelete={() => deleteTask.mutate(task.id)}
+                disabled={updateTask.isPending || deleteTask.isPending}
               />
             ))}
           </ul>
         </section>
       )}
       {tasksQuery.hasNextPage && (
-        <div className="task-pagination">
-          <button
-            className="secondary-button"
-            type="button"
-            onClick={() => void tasksQuery.fetchNextPage()}
-            disabled={tasksQuery.isFetchingNextPage}
-          >
-            {tasksQuery.isFetchingNextPage ? (
-              <>
-                <LoaderCircle size={15} /> Loading more tasks…
-              </>
-            ) : (
-              "Load more tasks"
-            )}
-          </button>
-        </div>
+        <>
+          <div className="task-pagination">
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={() => void tasksQuery.fetchNextPage()}
+              disabled={tasksQuery.isFetchingNextPage}
+            >
+              {tasksQuery.isFetchingNextPage ? (
+                <>
+                  <LoaderCircle size={15} /> Loading more tasks…
+                </>
+              ) : (
+                "Load more tasks"
+              )}
+            </button>
+          </div>
+          <p className="task-search-note">Search and filters apply to the tasks loaded so far.</p>
+        </>
       )}
       {tasksQuery.isFetchNextPageError && (
         <div className="inline-error" role="alert">
@@ -224,45 +400,209 @@ export function TasksPage() {
   );
 }
 
+function TaskStatistic({
+  label,
+  value,
+  icon,
+  detail,
+}: {
+  label: string;
+  value: number | string;
+  icon: ReactNode;
+  detail: string;
+}) {
+  return (
+    <article className="task-stat-card">
+      <span className="task-stat-icon">{icon}</span>
+      <span className="task-stat-label">{label}</span>
+      <strong>{value}</strong>
+      <small>{detail}</small>
+    </article>
+  );
+}
+
 function TaskRow({
   task,
   onComplete,
+  onUpdate,
   onDelete,
+  disabled,
 }: {
   task: Task;
   onComplete: () => void;
+  onUpdate: (update: TaskUpdate) => Promise<void>;
   onDelete: () => void;
+  disabled: boolean;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editError, setEditError] = useState("");
+  const [editTitle, setEditTitle] = useState(task.title);
+  const [editDescription, setEditDescription] = useState(task.description ?? "");
+  const [editPriority, setEditPriority] = useState(task.priority);
+  const [editDueDate, setEditDueDate] = useState("");
+
+  function startEditing() {
+    setEditTitle(task.title);
+    setEditDescription(task.description ?? "");
+    setEditPriority(task.priority);
+    setEditDueDate(task.dueAt ? new Date(task.dueAt).toISOString().slice(0, 10) : "");
+    setEditError("");
+    setEditing(true);
+    setConfirmDelete(false);
+  }
+
+  async function saveTask(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editTitle.trim()) {
+      setEditError("Task title is required.");
+      return;
+    }
+    setEditError("");
+    try {
+      await onUpdate({
+        title: editTitle.trim(),
+        description: editDescription.trim(),
+        priority: editPriority,
+        dueAt: editDueDate ? new Date(`${editDueDate}T23:59:00`).toISOString() : null,
+      });
+      setEditing(false);
+    } catch (cause) {
+      setEditError(cause instanceof Error ? cause.message : "Task could not be updated.");
+    }
+  }
+
   return (
-    <li className={`full-task-row ${task.status === "completed" ? "task-completed" : ""}`}>
+    <li
+      className={`full-task-row ${task.status === "completed" ? "task-completed" : ""} ${editing ? "task-row-editing" : ""}`}
+    >
       <button
         className="task-check"
+        type="button"
+        disabled={disabled || editing}
         onClick={onComplete}
         aria-label={task.status === "completed" ? `Reopen ${task.title}` : `Complete ${task.title}`}
       >
         {task.status === "completed" ? <Check size={14} /> : <Circle size={17} />}
       </button>
-      <div className="full-task-copy">
-        <strong>{task.title}</strong>
-        {task.description && <span>{task.description}</span>}
-        <div className="task-meta">
-          <span className={`priority-tag priority-tag-${task.priority}`}>
-            {task.priority} priority
-          </span>
-          {task.dueAt && (
-            <span>
-              <CalendarDays size={12} /> Due {new Date(task.dueAt).toLocaleDateString()}
+      {editing ? (
+        <form className="task-edit-form" onSubmit={(event) => void saveTask(event)}>
+          <label>
+            <span>Task title</span>
+            <input
+              value={editTitle}
+              onChange={(event) => setEditTitle(event.target.value)}
+              maxLength={200}
+              required
+            />
+          </label>
+          <label>
+            <span>Description</span>
+            <textarea
+              value={editDescription}
+              onChange={(event) => setEditDescription(event.target.value)}
+              maxLength={5000}
+              rows={2}
+            />
+          </label>
+          <div className="task-edit-fields">
+            <label>
+              <span>Priority</span>
+              <select
+                value={editPriority}
+                onChange={(event) => {
+                  if (
+                    event.target.value === "low" ||
+                    event.target.value === "medium" ||
+                    event.target.value === "high"
+                  ) {
+                    setEditPriority(event.target.value);
+                  }
+                }}
+              >
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+            <label>
+              <span>Due date</span>
+              <input
+                type="date"
+                value={editDueDate}
+                onChange={(event) => setEditDueDate(event.target.value)}
+              />
+            </label>
+          </div>
+          {editError && (
+            <span className="task-edit-error" role="alert">
+              {editError}
             </span>
           )}
-        </div>
-      </div>
-      <button
-        className="icon-button task-delete"
-        onClick={onDelete}
-        aria-label={`Delete ${task.title}`}
-      >
-        <Trash2 size={15} />
-      </button>
+          <div className="task-edit-actions">
+            <button type="submit" className="primary-button" disabled={disabled}>
+              <Save size={14} /> Save changes
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => setEditing(false)}
+              disabled={disabled}
+            >
+              <X size={14} /> Cancel
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <div className="full-task-copy">
+            <strong>{task.title}</strong>
+            {task.description && <span>{task.description}</span>}
+            <div className="task-meta">
+              <span className={`priority-tag priority-tag-${task.priority}`}>
+                {task.priority} priority
+              </span>
+              {task.dueAt && (
+                <span>
+                  <CalendarDays size={12} /> Due {new Date(task.dueAt).toLocaleDateString()}
+                </span>
+              )}
+            </div>
+            <details className="task-details">
+              <summary>Details</summary>
+              <span>Created {new Date(task.createdAt).toLocaleDateString()}</span>
+              {task.completedAt && (
+                <span>Completed {new Date(task.completedAt).toLocaleDateString()}</span>
+              )}
+            </details>
+          </div>
+          {confirmDelete ? (
+            <div className="task-delete-confirm" role="group" aria-label="Confirm task deletion">
+              <span>Delete this task?</span>
+              <button type="button" onClick={onDelete} disabled={disabled}>
+                Delete
+              </button>
+              <button type="button" onClick={() => setConfirmDelete(false)} disabled={disabled}>
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <details className="task-action-menu">
+              <summary aria-label={`More actions for ${task.title}`}>
+                <MoreHorizontal size={17} />
+              </summary>
+              <div>
+                <button type="button" onClick={startEditing}>
+                  <Pencil size={14} /> Edit task
+                </button>
+                <button type="button" onClick={() => setConfirmDelete(true)}>
+                  <Trash2 size={14} /> Delete task
+                </button>
+              </div>
+            </details>
+          )}
+        </>
+      )}
     </li>
   );
 }

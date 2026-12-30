@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Brain, Plus, Sparkles, Trash2 } from "lucide-react";
+import { Brain, Plus, Search, Sparkles, Trash2 } from "lucide-react";
 import { apiRequest } from "../../lib/api";
 
 type MemoryCategory = "preference" | "workflow" | "goal" | "project" | "fact";
@@ -26,6 +26,7 @@ export function MemoriesPage() {
   const [content, setContent] = useState("");
   const [category, setCategory] = useState<MemoryCategory>("preference");
   const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
   const memoriesQuery = useQuery({
     queryKey: ["memories"],
     queryFn: () => apiRequest<Memory[]>("/api/v1/memories"),
@@ -77,6 +78,11 @@ export function MemoriesPage() {
     onError: (cause) =>
       setError(cause instanceof Error ? cause.message : "Memory settings could not be updated."),
   });
+  const normalizedSearch = search.trim().toLocaleLowerCase();
+  const matchingMemories =
+    memoriesQuery.data?.filter((memory) =>
+      `${memory.content} ${memory.category}`.toLocaleLowerCase().includes(normalizedSearch),
+    ) ?? [];
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -174,14 +180,22 @@ export function MemoriesPage() {
         </div>
       )}
       <section className="panel memory-list-panel">
-        <div className="panel-heading">
+        <div className="panel-heading memory-list-heading">
           <div>
             <span className="panel-kicker">YOUR SAVED DETAILS</span>
             <h2>
-              Memory library{" "}
-              <span className="heading-count">{memoriesQuery.data?.length ?? 0}</span>
+              Memory library <span className="heading-count">{matchingMemories.length}</span>
             </h2>
           </div>
+          <label className="task-search memory-search">
+            <Search size={15} />
+            <input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search memories"
+              aria-label="Search saved memories"
+            />
+          </label>
         </div>
         {memoriesQuery.isLoading ? (
           <div className="skeleton-lines">
@@ -197,9 +211,9 @@ export function MemoriesPage() {
               Retry
             </button>
           </div>
-        ) : memoriesQuery.data?.length ? (
+        ) : matchingMemories.length ? (
           <ul className="memory-list">
-            {memoriesQuery.data.map((memory) => (
+            {matchingMemories.map((memory) => (
               <li
                 key={memory.id}
                 className={`memory-item ${memory.enabled ? "" : "memory-disabled"}`}
@@ -246,7 +260,9 @@ export function MemoriesPage() {
             </div>
             <strong>Your memory, your choice.</strong>
             <span>
-              Saved details will appear here, and you can edit or remove them whenever you like.
+              {normalizedSearch
+                ? "No saved memories match your search."
+                : "Saved details will appear here, and you can disable or remove them whenever you like."}
             </span>
           </div>
         )}
